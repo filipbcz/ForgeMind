@@ -190,14 +190,18 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     result.failure?.retryable ?? false,
     result.failure?.kind ?? 'unknown'
   );
-  const patchBytes = Buffer.from(result.patch, 'utf8');
+  const patchBytes = result.patchBlobSha256
+    ? await readAuthoringPayload(windowsWorkers, result.jobId, {
+      sha256: result.patchBlobSha256, sizeBytes: result.resultBundle.sizeBytes, blobSha256: result.patchBlobSha256
+    }, 'Git binary patch')
+    : Buffer.from(result.patch, 'utf8');
   const patchHash = createHash('sha256').update(patchBytes).digest('hex');
   if (result.resultBundle.version !== 1 || result.resultBundle.format !== 'git-binary-patch'
     || result.resultBundle.sizeBytes !== patchBytes.length || result.resultBundle.sha256.toLowerCase() !== patchHash) {
     throw new Error('Windows result reconciliation failed: result bundle hash or size does not match its binary patch.');
   }
   for (const object of result.resultBundle.lfsObjects) {
-    const content = decodeHydratedAuthoringPayload(object, `Git LFS object ${object.oid}`);
+    const content = await readAuthoringPayload(windowsWorkers, result.jobId, object, `Git LFS object ${object.oid}`);
     if (content.length !== object.sizeBytes || createHash('sha256').update(content).digest('hex') !== object.oid.toLowerCase()) {
       throw new Error(`Windows result reconciliation failed: Git LFS object ${object.oid} is corrupt.`);
     }
@@ -207,13 +211,15 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
   if (result.resultBundle.lfsObjects.length > 0) {
     await runGitCapture(input.workspacePath, ['lfs', 'install', '--local'], input.signal);
   }
+  const outputPayloads = new Map<string, Buffer>();
   for (const output of result.resultBundle.outputs) {
-    const content = decodeHydratedAuthoringPayload(output, `managed output ${output.path}`);
+    const content = await readAuthoringPayload(windowsWorkers, result.jobId, output, `managed output ${output.path}`);
     if (content.length !== output.sizeBytes || createHash('sha256').update(content).digest('hex') !== output.sha256.toLowerCase()) {
       throw new Error(`Windows result reconciliation failed: managed output ${output.path} is corrupt.`);
     }
+    outputPayloads.set(output.sha256.toLowerCase(), content);
   }
-  await replaceGitPatch(input.workspacePath, priorPatch, result.patch, input.signal);
+  await replaceGitPatch(input.workspacePath, priorPatch, patchBytes, input.signal);
   await verifyWindowsResultTree(input.workspacePath, result, input.signal);
   if (result.resultBundle.lfsObjects.length > 0) {
     const supplied = new Set(result.resultBundle.lfsObjects.map(({ oid }) => oid.toLowerCase()));
@@ -228,13 +234,13 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
   }
   const changedFiles = (await runGitCapture(input.workspacePath, ['diff', '--cached', '--name-only', '-z', 'HEAD'], input.signal))
     .split('\0').filter(Boolean).map((path) => path.replaceAll('\\', '/'));
-  const outputEvidence = await materializeWindowsOutputs(input.workspacePath, result.resultBundle.outputs);
+  const outputEvidence = await materializeWindowsOutputs(input.workspacePath, result.resultBundle.outputs, outputPayloads);
   const persistentEvidence = await materializePersistentOutputReceipt(input.workspacePath, result.deviceId,
     result.resultBundle.persistentOutputs ?? [], result.processes, input.executionIntent);
   outputEvidence.push(...persistentEvidence);
   const reviewNotice = result.contentAssessment.productionReviewRequired
     ? '\n\nProduction-content review required: technical loadability and provenance passed, but these signals do not approve visual or domain quality.' : '';
-  return { outcome: result.patch.trim() ? 'changes_made' : 'already_satisfied',
+  return { outcome: patchBytes.length > 0 ? 'changes_made' : 'already_satisfied',
     summary: `${outputEvidence.length > 0 ? `${result.summary}\n\nManaged output evidence: ${outputEvidence.join(', ')}` : result.summary}${reviewNotice}`,
     changedFiles, evidenceFiles: outputEvidence, diffStat: { filesChanged: changedFiles.length, insertions: 0, deletions: 0 },
     validationChecks: [], architectureUpdate: undefined };
@@ -279,13 +285,15 @@ export function classifyAuthoringEvidence(prompt: string, acceptanceCriteria: st
     settings: { requiredCapabilities, requiresUnrealAssets } } : undefined;
 }
 
-async function materializeWindowsOutputs(workspacePath: string, outputs: WindowsAuthoringResult['resultBundle']['outputs']): Promise<string[]> {
+async function materializeWindowsOutputs(workspacePath: string, outputs: WindowsAuthoringResult['resultBundle']['outputs'],
+  payloads: ReadonlyMap<string, Buffer>): Promise<string[]> {
   if (outputs.length === 0) return [];
   const root = resolve(workspacePath, '.forgemind-outputs'); await mkdir(root, { recursive: true });
   await excludeManagedEvidenceFromGit(workspacePath);
   const evidence: string[] = [];
   for (const output of outputs) {
-    const target = resolve(root, output.path); const content = decodeHydratedAuthoringPayload(output, `managed output ${output.path}`);
+    const target = resolve(root, output.path); const content = payloads.get(output.sha256.toLowerCase());
+    if (!content) throw new Error(`Windows result reconciliation failed: managed output ${output.path} was not materialized.`);
     await mkdir(resolve(target, '..'), { recursive: true }); await writeFile(target, content); evidence.push(`.forgemind-outputs/${output.path}`);
   }
   return evidence;
@@ -324,9 +332,13 @@ async function excludeManagedEvidenceFromGit(workspacePath: string): Promise<voi
   }
 }
 
-function decodeHydratedAuthoringPayload(entry: { contentBase64?: string }, label: string): Buffer {
-  if (entry.contentBase64 === undefined) throw new Error(`Windows result reconciliation failed: ${label} was not hydrated from artifact storage.`);
-  return Buffer.from(entry.contentBase64, 'base64');
+async function readAuthoringPayload(windowsWorkers: WindowsWorkerRepository, jobId: string,
+  entry: { sha256: string; sizeBytes: number; contentBase64?: string; blobSha256?: string }, label: string): Promise<Buffer> {
+  if (entry.contentBase64 !== undefined) return Buffer.from(entry.contentBase64, 'base64');
+  if (entry.blobSha256 !== entry.sha256) throw new Error(`Windows result reconciliation failed: ${label} has an invalid blob reference.`);
+  const content = await windowsWorkers.readAuthoringBlob(jobId, entry.blobSha256);
+  if (!content) throw new Error(`Windows result reconciliation failed: ${label} is unavailable from artifact storage.`);
+  return content;
 }
 
 async function verifyWindowsResultTree(workspacePath: string, result: WindowsAuthoringResult, signal?: AbortSignal): Promise<void> {
@@ -368,7 +380,7 @@ async function runGitCapture(workspacePath: string, args: string[], signal?: Abo
   });
 }
 
-export async function replaceGitPatch(workspacePath: string, previousPatch: string, patch: string, signal?: AbortSignal): Promise<void> {
+export async function replaceGitPatch(workspacePath: string, previousPatch: string, patch: string | Buffer, signal?: AbortSignal): Promise<void> {
   if (previousPatch.trim()) {
     // Both patches are complete, base-relative representations of the managed
     // checkout. Restore tracked paths to that base first so replacement works
@@ -376,14 +388,14 @@ export async function replaceGitPatch(workspacePath: string, previousPatch: stri
     await runGitCapture(workspacePath, ['restore', '--source=HEAD', '--staged', '--worktree', '--', '.'], signal);
   }
   try {
-    if (patch.trim()) await runGitApply(workspacePath, patch, false, signal, true);
+    if (typeof patch === 'string' ? patch.trim() : patch.length > 0) await runGitApply(workspacePath, patch, false, signal, true);
   } catch (error) {
     if (previousPatch.trim()) await runGitApply(workspacePath, previousPatch, false, signal, true);
     throw error;
   }
 }
 
-async function runGitApply(workspacePath: string, patch: string, reverse: boolean, signal?: AbortSignal, updateIndex = false): Promise<void> {
+async function runGitApply(workspacePath: string, patch: string | Buffer, reverse: boolean, signal?: AbortSignal, updateIndex = false): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn('git', ['apply', ...(reverse ? ['--reverse'] : []), ...(updateIndex ? ['--index'] : []), '--binary', '--whitespace=nowarn', '-'], { cwd: workspacePath, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = ''; child.stderr.on('data', (chunk) => { stderr += String(chunk); });

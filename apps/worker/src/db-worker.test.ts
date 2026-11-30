@@ -3568,7 +3568,7 @@ describe('real-engine authoring packet classification', () => {
       await writeFile(join(workspace, 'scene.txt'), 'before\n');
       await git.status();
       const { replaceGitPatch } = await import('./db-worker.js');
-      await replaceGitPatch(workspace, '', patch);
+      await replaceGitPatch(workspace, '', Buffer.from(patch, 'utf8'));
       expect((await git.diff(['--cached', '--name-only'])).trim()).toBe('scene.txt');
       expect((await git.show([':scene.txt'])).trim()).toBe('after');
     } finally {

@@ -343,8 +343,14 @@ describe('WindowsWorkerRepository capability leases', () => {
       }
     };
     const transaction = vi.fn(async (work: any) => work(tx));
+    const queryRaw = vi.fn(async () => {
+      blob = { jobId: 'job_1', sha256, sizeBytes: BigInt(content.length), content };
+      chunks.splice(0);
+      return [{ inserted: true, completed: true }];
+    });
     const repository = new WindowsWorkerRepository({
       $transaction: transaction,
+      $queryRaw: queryRaw,
       windowsAuthoringBlob: { findUnique: vi.fn(async () => blob ? { sizeBytes: blob.sizeBytes } : null) },
       windowsAuthoringBlobChunk: { findMany: tx.windowsAuthoringBlobChunk.findMany }
     } as any);
@@ -358,13 +364,13 @@ describe('WindowsWorkerRepository capability leases', () => {
     await expect(repository.completeAuthoringBlob('device_1', { ...identity, sizeBytes: content.length })).resolves.toBe('accepted');
     expect(Buffer.from(blob.content)).toEqual(content);
     expect(blob.sha256).toBe(sha256);
-    expect(transaction).toHaveBeenLastCalledWith(expect.any(Function), { maxWait: 10_000, timeout: 120_000 });
+    expect(queryRaw).toHaveBeenCalledOnce();
     await expect(repository.completeAuthoringBlob('device_1', { ...identity, sizeBytes: content.length })).resolves.toBe('duplicate');
     await expect(repository.completeAuthoringBlob('device_1', { ...identity, sizeBytes: content.length + 1 })).resolves.toBe('conflict');
-    expect(transaction).toHaveBeenCalledTimes(4);
+    expect(transaction).toHaveBeenCalledTimes(3);
   });
 
-  it('hydrates a present zero-byte authoring patch instead of reporting it as unavailable', async () => {
+  it('returns blob references without base64 hydration and reads binary payloads on demand', async () => {
     const emptySha = createHash('sha256').update('').digest('hex');
     const authoringResult = {
       kind: 'authoring-result', protocolVersion: 2, projectId: 'project_1', taskId: 'task_1', runId: 'run_1',
@@ -383,14 +389,15 @@ describe('WindowsWorkerRepository capability leases', () => {
       windowsExecutionJob: { findUnique: vi.fn(async () => ({
         status: 'failed', packet: { kind: 'authoring', authoringResult }
       })) },
-      windowsAuthoringBlob: { findMany: vi.fn(async () => [{ sha256: emptySha, content: Buffer.alloc(0) }]) }
+      windowsAuthoringBlob: { findUnique: vi.fn(async () => ({ content: Buffer.alloc(0) })) }
     };
-
-    await expect(new WindowsWorkerRepository(prisma).waitForAuthoringResult('job_1')).resolves.toMatchObject({
+    const repository = new WindowsWorkerRepository(prisma);
+    await expect(repository.waitForAuthoringResult('job_1')).resolves.toMatchObject({
       patch: '',
-      patchBlobSha256: undefined,
+      patchBlobSha256: emptySha,
       summary: 'No authoring provider is available.'
     });
+    await expect(repository.readAuthoringBlob('job_1', emptySha)).resolves.toEqual(Buffer.alloc(0));
   });
 
   it('accepts the exact deferred check result without restarting the completed task', async () => {

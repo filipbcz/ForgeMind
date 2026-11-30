@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { canonicalizeWorkerProbeEvidence, deferLegacyWindowsExecutionPacket, isWindowsAuthoringPacket, isWindowsAuthoringResult, isWindowsExecutionPacket, isWindowsExecutionResult, reconcileRealEngineEvidence, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, WINDOWS_DEVICE_OFFLINE_AFTER_MS } from '@forgemind/core';
 import type {
   WorkerCapability, WorkerProbeEvidence, WindowsExecutionJob, WindowsExecutionLease,
@@ -9,9 +9,6 @@ import type { WindowsEvidenceUpload, WindowsWorkerOperationsReadModel } from '@f
 import type { WindowsAuthoringProgress } from '@forgemind/core';
 
 type TransactionClient = Omit<PrismaClient, '$connect' | '$disconnect' | '$on' | '$transaction' | '$use' | '$extends'>;
-
-const AUTHORING_BLOB_COMPLETE_TRANSACTION_TIMEOUT_MS = 120_000;
-const AUTHORING_BLOB_COMPLETE_TRANSACTION_MAX_WAIT_MS = 10_000;
 
 function hasExactRequiredToolchain(real: import('@forgemind/core').RealEngineEvidence): boolean {
   const required = real.settings.requiredToolVersions;
@@ -232,30 +229,10 @@ export class WindowsWorkerRepository {
       if (!job) throw new Error('Windows authoring job was not found.');
       const packet = job.packet as unknown as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };
       if (packet.authoringResult && isWindowsAuthoringResult(packet.authoringResult)) {
-        const blobs = await this.prisma.windowsAuthoringBlob.findMany({ where: { jobId } });
-        const byHash = new Map(blobs.map((blob) => [blob.sha256.toLowerCase(), Buffer.from(blob.content).toString('base64')]));
-        const hydrate = <T extends { sha256: string; contentBase64?: string; blobSha256?: string }>(entry: T): T & { contentBase64: string } => {
-          if (entry.contentBase64 !== undefined) return entry as T & { contentBase64: string };
-          const contentBase64 = byHash.get(entry.blobSha256?.toLowerCase() ?? '');
-          // Empty content has an empty base64 representation. It is still a
-          // present, valid content-addressed blob and must not be confused
-          // with a missing map entry.
-          if (contentBase64 === undefined) throw new Error(`Windows authoring blob ${entry.blobSha256 ?? entry.sha256} is unavailable.`);
-          const { blobSha256: _blobSha256, ...rest } = entry;
-          return { ...rest, contentBase64 } as T & { contentBase64: string };
-        };
-        const patchBase64 = packet.authoringResult.patchBlobSha256
-          ? byHash.get(packet.authoringResult.patchBlobSha256.toLowerCase()) : undefined;
-        if (packet.authoringResult.patchBlobSha256 && patchBase64 === undefined) {
-          throw new Error(`Windows authoring patch blob ${packet.authoringResult.patchBlobSha256} is unavailable.`);
-        }
-        return { ...packet.authoringResult, resultBundle: { ...packet.authoringResult.resultBundle,
-          lfsObjects: packet.authoringResult.resultBundle.lfsObjects.map(hydrate),
-          outputs: packet.authoringResult.resultBundle.outputs.map(hydrate) },
-          patch: patchBase64 !== undefined
-            ? Buffer.from(patchBase64, 'base64').toString('utf8')
-            : packet.authoringResult.patch,
-          patchBlobSha256: undefined };
+        // Keep content-addressed payloads as references here. The worker reads
+        // each required blob as binary data on demand, avoiding a large
+        // Buffer -> base64 string -> Buffer -> UTF-8 string amplification.
+        return packet.authoringResult;
       }
       if (job.status === 'cancelled') throw new Error('Windows authoring job cancelled.');
       if (job.status === 'expired') {
@@ -267,6 +244,14 @@ export class WindowsWorkerRepository {
       await new Promise<void>((resolve) => { const timer = setTimeout(resolve, 1_000); signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
     }
     throw new Error('Windows authoring was cancelled.');
+  }
+
+  async readAuthoringBlob(jobId: string, sha256: string): Promise<Buffer | undefined> {
+    const blob = await this.prisma.windowsAuthoringBlob.findUnique({
+      where: { jobId_sha256: { jobId, sha256: sha256.toLowerCase() } },
+      select: { content: true }
+    });
+    return blob ? (Buffer.isBuffer(blob.content) ? blob.content : Buffer.from(blob.content)) : undefined;
   }
 
   async uploadAuthoringBlobChunk(deviceId: string, input: WindowsAuthoringBlobChunkInput): Promise<'accepted' | 'duplicate' | 'conflict'> {
@@ -299,32 +284,69 @@ export class WindowsWorkerRepository {
     });
     if (completed) return Number(completed.sizeBytes) === input.sizeBytes ? 'duplicate' : 'conflict';
 
-    // Reading, concatenating and hashing a large Unreal result can take many
-    // seconds on the production Raspberry Pi. Do that work before opening the
-    // interactive transaction so the transaction only protects the lease
-    // recheck, final blob insert and idempotent chunk cleanup.
-    const chunks = await this.prisma.windowsAuthoringBlobChunk.findMany({ where: { jobId: input.jobId, sha256: input.sha256 }, orderBy: { chunkIndex: 'asc' } });
-    if (chunks.length !== input.totalChunks || chunks.some((chunk, index) => chunk.chunkIndex !== index || chunk.totalChunks !== input.totalChunks)) return 'conflict';
-    const content = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.content)));
-    if (content.length !== input.sizeBytes || createHash('sha256').update(content).digest('hex') !== input.sha256.toLowerCase()) return 'conflict';
-
-    return this.prisma.$transaction(async (tx) => {
-      const lease = await tx.windowsExecutionLease.findFirst({ where: { id: input.leaseId, jobId: input.jobId, sessionId: input.sessionId,
-        deviceId, nonce: input.nonce, status: 'active' }, include: { job: true } });
-      if (!lease || !isWindowsAuthoringPacket(lease.job.packet) || lease.job.packet.inputHash !== input.inputHash) return 'conflict';
-      const existing = await tx.windowsAuthoringBlob.findUnique({
-        where: { jobId_sha256: { jobId: input.jobId, sha256: input.sha256 } },
-        select: { sizeBytes: true }
-      });
-      if (existing) return Number(existing.sizeBytes) === input.sizeBytes ? 'duplicate' : 'conflict';
-      const currentChunks = await tx.windowsAuthoringBlobChunk.findMany({ where: { jobId: input.jobId, sha256: input.sha256 },
-        orderBy: { chunkIndex: 'asc' }, select: { chunkIndex: true, totalChunks: true, sizeBytes: true } });
-      if (currentChunks.length !== chunks.length || currentChunks.some((chunk, index) => chunk.chunkIndex !== chunks[index]?.chunkIndex
-        || chunk.totalChunks !== chunks[index]?.totalChunks || chunk.sizeBytes !== chunks[index]?.sizeBytes)) return 'conflict';
-      await tx.windowsAuthoringBlob.create({ data: { jobId: input.jobId, sha256: input.sha256, sizeBytes: BigInt(input.sizeBytes), content } });
-      await tx.windowsAuthoringBlobChunk.deleteMany({ where: { jobId: input.jobId, sha256: input.sha256 } });
-      return 'accepted';
-    }, { maxWait: AUTHORING_BLOB_COMPLETE_TRANSACTION_MAX_WAIT_MS, timeout: AUTHORING_BLOB_COMPLETE_TRANSACTION_TIMEOUT_MS });
+    // Keep large authoring payloads inside PostgreSQL. Loading all chunks via
+    // Prisma, concatenating them in Node and then serializing the resulting
+    // Buffer back through the query engine creates several full-size copies.
+    // A 136 MB Unreal result was enough to exhaust the Raspberry Pi API
+    // container. This single statement validates, hashes, stores and removes
+    // the chunks atomically without returning the payload to Node.
+    const sha256 = input.sha256.toLowerCase();
+    const [outcome] = await this.prisma.$queryRaw<Array<{ inserted: boolean; completed: boolean }>>(Prisma.sql`
+      WITH valid_lease AS (
+        SELECT 1
+        FROM "windows_execution_leases" l
+        JOIN "windows_execution_jobs" j ON j."id" = l."job_id"
+        WHERE l."id" = ${input.leaseId}
+          AND l."job_id" = ${input.jobId}
+          AND l."session_id" = ${input.sessionId}
+          AND l."device_id" = ${deviceId}
+          AND l."nonce" = ${input.nonce}
+          AND l."status" = 'active'
+          AND j."packet"->>'kind' = 'authoring'
+          AND j."packet"->>'inputHash' = ${input.inputHash}
+      ), assembled AS (
+        SELECT count(*)::integer AS "chunkCount",
+          min(c."chunk_index") AS "minIndex",
+          max(c."chunk_index") AS "maxIndex",
+          coalesce(sum(c."size_bytes"), 0)::bigint AS "totalSize",
+          bool_and(c."total_chunks" = ${input.totalChunks}) AS "matchingTotal",
+          string_agg(c."content", ''::bytea ORDER BY c."chunk_index") AS "content"
+        FROM "windows_authoring_blob_chunks" c
+        CROSS JOIN valid_lease
+        WHERE c."job_id" = ${input.jobId} AND c."sha256" = ${sha256}
+      ), inserted AS (
+        INSERT INTO "windows_authoring_blobs" ("job_id", "sha256", "size_bytes", "content", "created_at")
+        SELECT ${input.jobId}, ${sha256}, ${BigInt(input.sizeBytes)}, a."content", now()
+        FROM assembled a
+        WHERE a."chunkCount" = ${input.totalChunks}
+          AND a."minIndex" = 0
+          AND a."maxIndex" = ${input.totalChunks - 1}
+          AND a."totalSize" = ${BigInt(input.sizeBytes)}
+          AND a."matchingTotal" = true
+          AND octet_length(a."content") = ${input.sizeBytes}
+          AND encode(public.digest(a."content", 'sha256'), 'hex') = ${sha256}
+        ON CONFLICT ("job_id", "sha256") DO NOTHING
+        RETURNING "size_bytes"
+      ), valid_blob AS (
+        SELECT "size_bytes", true AS "inserted" FROM inserted
+        UNION ALL
+        SELECT b."size_bytes", false AS "inserted"
+        FROM "windows_authoring_blobs" b
+        WHERE b."job_id" = ${input.jobId} AND b."sha256" = ${sha256}
+          AND NOT EXISTS (SELECT 1 FROM inserted)
+      ), deleted AS (
+        DELETE FROM "windows_authoring_blob_chunks" c
+        USING valid_blob b
+        WHERE c."job_id" = ${input.jobId} AND c."sha256" = ${sha256}
+          AND b."size_bytes" = ${BigInt(input.sizeBytes)}
+        RETURNING 1
+      )
+      SELECT coalesce(bool_or(v."inserted"), false) AS "inserted",
+        coalesce(bool_or(v."size_bytes" = ${BigInt(input.sizeBytes)}), false) AS "completed"
+      FROM valid_blob v
+      CROSS JOIN (SELECT count(*) FROM deleted) cleanup
+    `);
+    return outcome?.inserted ? 'accepted' : outcome?.completed ? 'duplicate' : 'conflict';
   }
 
   async uploadEvidence(deviceId: string, upload: WindowsEvidenceUpload): Promise<'accepted' | 'duplicate' | 'conflict'> {
