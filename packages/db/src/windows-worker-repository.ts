@@ -290,6 +290,15 @@ export class WindowsWorkerRepository {
   }
 
   async completeAuthoringBlob(deviceId: string, input: WindowsAuthoringBlobCompleteInput): Promise<'accepted' | 'duplicate' | 'conflict'> {
+    // Completion must remain idempotent after the source chunks are deleted.
+    // A large blob can commit successfully while its HTTP response is lost or
+    // times out, in which case the runner repeats this exact request.
+    const completed = await this.prisma.windowsAuthoringBlob.findUnique({
+      where: { jobId_sha256: { jobId: input.jobId, sha256: input.sha256 } },
+      select: { sizeBytes: true }
+    });
+    if (completed) return Number(completed.sizeBytes) === input.sizeBytes ? 'duplicate' : 'conflict';
+
     // Reading, concatenating and hashing a large Unreal result can take many
     // seconds on the production Raspberry Pi. Do that work before opening the
     // interactive transaction so the transaction only protects the lease
@@ -303,7 +312,10 @@ export class WindowsWorkerRepository {
       const lease = await tx.windowsExecutionLease.findFirst({ where: { id: input.leaseId, jobId: input.jobId, sessionId: input.sessionId,
         deviceId, nonce: input.nonce, status: 'active' }, include: { job: true } });
       if (!lease || !isWindowsAuthoringPacket(lease.job.packet) || lease.job.packet.inputHash !== input.inputHash) return 'conflict';
-      const existing = await tx.windowsAuthoringBlob.findUnique({ where: { jobId_sha256: { jobId: input.jobId, sha256: input.sha256 } } });
+      const existing = await tx.windowsAuthoringBlob.findUnique({
+        where: { jobId_sha256: { jobId: input.jobId, sha256: input.sha256 } },
+        select: { sizeBytes: true }
+      });
       if (existing) return Number(existing.sizeBytes) === input.sizeBytes ? 'duplicate' : 'conflict';
       const currentChunks = await tx.windowsAuthoringBlobChunk.findMany({ where: { jobId: input.jobId, sha256: input.sha256 },
         orderBy: { chunkIndex: 'asc' }, select: { chunkIndex: true, totalChunks: true, sizeBytes: true } });

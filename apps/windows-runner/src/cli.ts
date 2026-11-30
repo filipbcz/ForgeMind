@@ -6,7 +6,7 @@ import { homedir, release as osRelease } from 'node:os';
 import { join } from 'node:path';
 import { stdin, stdout } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { classifyWindowsExecutionPacket, isWindowsAuthoringPacket, isWindowsExecutionPacket, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, type TaskModelSelection, type WindowsAuthoringResult, type WorkerProbeEvidence } from '@forgemind/core';
+import { classifyWindowsExecutionPacket, isWindowsAuthoringPacket, isWindowsExecutionPacket, redactSecrets, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, type TaskModelSelection, type WindowsAuthoringResult, type WorkerProbeEvidence } from '@forgemind/core';
 import { createProvider, listOpenAIModels, normalizeProviderError, resolveCodexBinary, type AIProvider, type ProviderModelOption, type ProviderSessionContext } from '@forgemind/providers';
 import { WindowsCredentialStore, type RunnerCredential } from './credential-store.js';
 import { cleanupWindowsValidationWorkspace, executeWindowsValidation } from './executor.js';
@@ -501,9 +501,11 @@ export async function submitAuthoringResultDurably(transport: WindowsRunnerTrans
   let delayMs = 1_000;
   while (!signal?.aborted) {
     try {
-      const manifest = await uploadAuthoringResultBlobs(transport, auth, result, signal);
+      const manifest = await uploadAuthoringResultBlobs(transport, auth, result, signal, report);
+      report(`Submitting authoring result manifest for ${result.jobId}.`);
       const submitted = await transport.submitResult(auth, manifest);
       if (!submitted.accepted) throw new Error(`ForgeMind rejected Windows authoring result ${result.jobId}.`);
+      report(`Authoring result ${result.jobId} was accepted.`);
       return submitted;
     } catch (error) {
       report(`Authoring result delivery will retry: ${error instanceof Error ? error.message : String(error)}`);
@@ -515,7 +517,7 @@ export async function submitAuthoringResultDurably(transport: WindowsRunnerTrans
 }
 
 export async function uploadAuthoringResultBlobs(transport: WindowsRunnerTransport, auth: RunnerCredential,
-  result: WindowsAuthoringResult, signal?: AbortSignal): Promise<WindowsAuthoringResult> {
+  result: WindowsAuthoringResult, signal?: AbortSignal, report: (message: string) => void = () => undefined): Promise<WindowsAuthoringResult> {
   const unique = new Map<string, { sha256: string; sizeBytes: number; contentBase64: string }>();
   const patchBytes = Buffer.from(result.patch, 'utf8');
   unique.set(result.resultBundle.sha256, { sha256: result.resultBundle.sha256, sizeBytes: patchBytes.length,
@@ -524,22 +526,29 @@ export async function uploadAuthoringResultBlobs(transport: WindowsRunnerTranspo
     if (entry.contentBase64 === undefined) continue;
     unique.set(entry.sha256, { sha256: entry.sha256, sizeBytes: entry.sizeBytes, contentBase64: entry.contentBase64 });
   }
-  for (const blob of unique.values()) {
+  const blobs = [...unique.values()];
+  for (const [blobIndex, blob] of blobs.entries()) {
     const content = Buffer.from(blob.contentBase64, 'base64');
     if (content.length !== blob.sizeBytes) throw new Error(`Authoring blob ${blob.sha256} has an invalid decoded size.`);
     const totalChunks = Math.max(1, Math.ceil(content.length / WINDOWS_AUTHORING_BLOB_CHUNK_BYTES));
+    const identity = `${blob.sha256.slice(0, 12)} (${blobIndex + 1}/${blobs.length}, ${content.length} bytes)`;
+    report(`Uploading authoring blob ${identity}.`);
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
       const chunk = content.subarray(chunkIndex * WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, (chunkIndex + 1) * WINDOWS_AUTHORING_BLOB_CHUNK_BYTES);
       await retryAuthoringDeliveryStep(() => transport.uploadAuthoringBlobChunk(auth, {
         jobId: result.jobId, leaseId: result.leaseId, sessionId: result.sessionId,
         nonce: result.nonce, inputHash: result.inputHash, sha256: blob.sha256, sizeBytes: chunk.length,
         chunkIndex, totalChunks, contentBase64: chunk.toString('base64')
-      }), signal);
+      }), signal, (attempt, error) => report(`Authoring blob ${identity} chunk ${chunkIndex + 1}/${totalChunks} retry ${attempt}: ${error}`));
+      if ((chunkIndex + 1) % 8 === 0 || chunkIndex + 1 === totalChunks) {
+        report(`Uploaded authoring blob ${identity} chunk ${chunkIndex + 1}/${totalChunks}.`);
+      }
     }
     await retryAuthoringDeliveryStep(() => transport.completeAuthoringBlob(auth, {
       jobId: result.jobId, leaseId: result.leaseId, sessionId: result.sessionId,
       nonce: result.nonce, inputHash: result.inputHash, sha256: blob.sha256, sizeBytes: content.length, totalChunks
-    }), signal);
+    }), signal, (attempt, error) => report(`Authoring blob ${identity} completion retry ${attempt}: ${error}`));
+    report(`Completed authoring blob ${identity}.`);
   }
   const reference = <T extends { sha256: string; contentBase64?: string; blobSha256?: string }>(entry: T): T => {
     if (entry.contentBase64 === undefined) return entry;
@@ -550,12 +559,15 @@ export async function uploadAuthoringResultBlobs(transport: WindowsRunnerTranspo
     lfsObjects: result.resultBundle.lfsObjects.map(reference), outputs: result.resultBundle.outputs.map(reference) } };
 }
 
-async function retryAuthoringDeliveryStep<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  let delayMs = 1_000;
+async function retryAuthoringDeliveryStep<T>(operation: () => Promise<T>, signal?: AbortSignal,
+  onRetry: (attempt: number, error: string) => void = () => undefined): Promise<T> {
+  let delayMs = 1_000; let attempt = 0;
   while (!signal?.aborted) {
     try {
       return await operation();
-    } catch {
+    } catch (error) {
+      attempt += 1;
+      onRetry(attempt, redactSecrets(error instanceof Error ? error.message : String(error)));
       await abortableDelay(delayMs, signal);
       delayMs = Math.min(delayMs * 2, 30_000);
     }

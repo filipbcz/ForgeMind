@@ -345,6 +345,7 @@ describe('WindowsWorkerRepository capability leases', () => {
     const transaction = vi.fn(async (work: any) => work(tx));
     const repository = new WindowsWorkerRepository({
       $transaction: transaction,
+      windowsAuthoringBlob: { findUnique: vi.fn(async () => blob ? { sizeBytes: blob.sizeBytes } : null) },
       windowsAuthoringBlobChunk: { findMany: tx.windowsAuthoringBlobChunk.findMany }
     } as any);
     const identity = { jobId: 'job_1', leaseId: 'lease_1', sessionId: 'session_1', nonce: 'nonce_1', inputHash: packetDigest,
@@ -358,6 +359,9 @@ describe('WindowsWorkerRepository capability leases', () => {
     expect(Buffer.from(blob.content)).toEqual(content);
     expect(blob.sha256).toBe(sha256);
     expect(transaction).toHaveBeenLastCalledWith(expect.any(Function), { maxWait: 10_000, timeout: 120_000 });
+    await expect(repository.completeAuthoringBlob('device_1', { ...identity, sizeBytes: content.length })).resolves.toBe('duplicate');
+    await expect(repository.completeAuthoringBlob('device_1', { ...identity, sizeBytes: content.length + 1 })).resolves.toBe('conflict');
+    expect(transaction).toHaveBeenCalledTimes(4);
   });
 
   it('hydrates a present zero-byte authoring patch instead of reporting it as unavailable', async () => {
