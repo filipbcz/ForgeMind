@@ -183,8 +183,13 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     ...(realEngineEvidence ? { realEngineEvidence } : {}),
     authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' }
   };
-  await windowsWorkers.enqueueAuthoring({ id: jobId, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId, requiredCapabilities, packet });
-  const result = await windowsWorkers.waitForAuthoringResult(jobId, input.signal);
+  const reusableResult = await (windowsWorkers as WindowsWorkerRepository & {
+    findReusableAuthoringResult(request: WindowsAuthoringPacket): Promise<WindowsAuthoringResult | undefined>;
+  }).findReusableAuthoringResult(packet);
+  if (!reusableResult) {
+    await windowsWorkers.enqueueAuthoring({ id: jobId, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId, requiredCapabilities, packet });
+  }
+  const result = reusableResult ?? await windowsWorkers.waitForAuthoringResult(jobId, input.signal);
   if (result.status !== 'succeeded') throw new WindowsAuthoringExecutionError(
     `Windows authoring ${result.status} at result tree ${result.resultTreeSha}: ${result.summary}`,
     result.failure?.retryable ?? false,

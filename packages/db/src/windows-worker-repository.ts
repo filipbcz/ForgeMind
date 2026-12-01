@@ -75,6 +75,20 @@ export interface EnqueueWindowsAuthoringInput extends Omit<EnqueueWindowsExecuti
   packet: WindowsAuthoringPacket;
 }
 
+export function canReuseWindowsAuthoringResult(previous: WindowsAuthoringPacket,
+  request: WindowsAuthoringPacket, result: import('@forgemind/core').WindowsAuthoringResult): boolean {
+  if (result.status !== 'succeeded' || previous.projectId !== request.projectId || previous.taskId !== request.taskId
+    || previous.repository !== request.repository || previous.baseCommitSha !== request.baseCommitSha
+    || previous.step.prompt !== request.step.prompt
+    || JSON.stringify(previous.step.acceptanceCriteria) !== JSON.stringify(request.step.acceptanceCriteria)
+    || JSON.stringify(previous.executionIntent) !== JSON.stringify(request.executionIntent)
+    || JSON.stringify(previous.artifactExpectations) !== JSON.stringify(request.artifactExpectations)
+    || JSON.stringify(previous.contentPolicy) !== JSON.stringify(request.contentPolicy)) return false;
+  const currentPatch = request.step.priorPatch ?? '';
+  return currentPatch === (previous.step.priorPatch ?? '')
+    || createHash('sha256').update(currentPatch, 'utf8').digest('hex') === result.resultBundle.sha256.toLowerCase();
+}
+
 export interface ClaimedWindowsExecution {
   job: WindowsExecutionJob;
   lease: WindowsExecutionLease;
@@ -219,6 +233,23 @@ export class WindowsWorkerRepository {
     await this.prisma.windowsExecutionJob.create({ data: { id, projectId: input.projectId, taskId: input.taskId, runId: input.runId,
       requiredCapabilities: asJson(input.requiredCapabilities), packet: asJson(input.packet), pendingPhase: input.pendingPhase ?? 'author' } });
     return id;
+  }
+
+  /** Reuses completed native work when only server-side reconciliation or
+   * delivery failed. This avoids another AI turn, Unreal pass, and artifact
+   * upload for the same semantic task result. */
+  async findReusableAuthoringResult(request: WindowsAuthoringPacket): Promise<import('@forgemind/core').WindowsAuthoringResult | undefined> {
+    const jobs = await this.prisma.windowsExecutionJob.findMany({
+      where: { projectId: request.projectId, taskId: request.taskId, status: 'succeeded', pendingPhase: 'author' },
+      select: { packet: true }, orderBy: { updatedAt: 'desc' }, take: 10
+    });
+    for (const job of jobs) {
+      if (!isWindowsAuthoringPacket(job.packet)) continue;
+      const previous = job.packet as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };
+      if (!previous.authoringResult || !isWindowsAuthoringResult(previous.authoringResult)) continue;
+      if (canReuseWindowsAuthoringResult(previous, request, previous.authoringResult)) return previous.authoringResult;
+    }
+    return undefined;
   }
 
   /** Waits for the lease result without imposing a workflow retry or duration

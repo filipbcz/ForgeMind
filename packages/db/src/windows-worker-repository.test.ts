@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { WindowsWorkerRepository } from './windows-worker-repository.js';
+import { canReuseWindowsAuthoringResult, WindowsWorkerRepository } from './windows-worker-repository.js';
 
 const packetDigest = 'a'.repeat(64);
 const queuedPacket = {
@@ -26,6 +26,23 @@ const leaseRow = {
 };
 
 describe('WindowsWorkerRepository capability leases', () => {
+  it('reuses completed authoring after server-only reconciliation failure without another native run', () => {
+    const authoredPatch = 'diff --git a/scene.txt b/scene.txt\n';
+    const packet: any = { kind: 'authoring', protocolVersion: 2, projectId: 'project_1', taskId: 'task_1', runId: 'old_run',
+      jobId: 'old_job', leaseId: 'old_lease', repository: 'owner/repo', sourceUrl: 'https://example.test/repo.git',
+      baseCommitSha: 'b'.repeat(40), step: { prompt: 'Author scene', acceptanceCriteria: ['Scene loads'], priorPatch: '' },
+      executionIntent: { implementationOwner: 'windows', requiredCapabilities: ['unreal'], requiresUnrealAuthoring: true },
+      artifactExpectations: [{ name: 'content', relativePath: 'Content', required: true }],
+      contentPolicy: { requiresUnrealAssets: true }, requiredCapabilities: ['windows'], managedRoots: ['.'], checkpoints: [], operations: [],
+      resourcePolicy: { timeoutSeconds: 1, maxLogBytes: 1, maxArtifactBytes: 1 }, nonce: 'n', inputHash: 'a'.repeat(64),
+      authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' } };
+    const result: any = { status: 'succeeded', resultBundle: { sha256: createHash('sha256').update(authoredPatch).digest('hex') } };
+    const retry = { ...packet, runId: 'new_run', jobId: 'new_job', step: { ...packet.step, priorPatch: authoredPatch } };
+    expect(canReuseWindowsAuthoringResult(packet, retry, result)).toBe(true);
+    expect(canReuseWindowsAuthoringResult(packet, { ...retry, step: { ...retry.step, acceptanceCriteria: ['Different scope'] } }, result)).toBe(false);
+    expect(canReuseWindowsAuthoringResult(packet, { ...retry, baseCommitSha: 'c'.repeat(40) }, result)).toBe(false);
+  });
+
   it('persists live authoring progress only through the matching active lifecycle lease', async () => {
     const updateMany = vi.fn(async () => ({ count: 1 }));
     const progress = { schemaVersion: 1 as const, jobId: 'job_1', leaseId: 'lease_1', sessionId: 'session_1', phase: 'author' as const,
