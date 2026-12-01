@@ -348,7 +348,15 @@ async function verifyWindowsResultTree(workspacePath: string, result: WindowsAut
     const abort = () => child.kill('SIGTERM'); signal?.addEventListener('abort', abort, { once: true }); child.once('error', reject);
     child.once('close', (code) => { signal?.removeEventListener('abort', abort); code === 0 ? resolve(stdout.trim()) : reject(new Error(`Windows tree verification failed: ${stderr}`)); });
   });
-  if (tree.toLowerCase() !== result.resultTreeSha.toLowerCase()) throw new Error('Windows result reconciliation failed: reconstructed Git tree does not match the runner result tree.');
+  if (tree.toLowerCase() !== result.resultTreeSha.toLowerCase()) {
+    const legacyCrlf = await verifyLegacyWindowsCrlfResultTree(workspacePath, result.tree, result.resultTreeSha, signal);
+    if (!legacyCrlf) throw new Error('Windows result reconciliation failed: reconstructed Git tree does not match the runner result tree.');
+    // The authenticated patch and reconstructed index are authoritative. Old
+    // runners calculated the advertised identity from CRLF checkout bytes;
+    // keep the remainder of this workflow on the canonical Git identity.
+    result.resultTreeSha = tree;
+    if (result.realEngineEvidence) result.realEngineEvidence.resultTreeSha = tree;
+  }
   const supplied = new Set(result.resultBundle.lfsObjects.map(({ oid }) => oid.toLowerCase()));
   const indexedPaths = await readIndexedPaths(workspacePath, signal);
   for (const { path } of selectIndexedResultTreeEntries(result.tree, indexedPaths)) {
@@ -357,6 +365,72 @@ async function verifyWindowsResultTree(workspacePath: string, result: WindowsAut
     if (pointer && !supplied.has(pointer[1]!.toLowerCase())) throw new Error(`Windows result reconciliation failed: missing Git LFS object ${pointer[1]} for ${path}.`);
   }
 }
+
+const LEGACY_CRLF_TEXT_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Compatibility for results produced before index-canonical tree metadata.
+ * Acceptance is deliberately narrow: every resulting path and mode must be
+ * present and every blob must either match exactly or, for text only, match
+ * after LF -> CRLF checkout conversion. The old advertised tree could be a
+ * stale checkpoint identity, so the authenticated patch plus the complete
+ * path/content manifest are the compatibility proof. */
+export async function verifyLegacyWindowsCrlfResultTree(workspacePath: string, entries: WindowsAuthoringResult['tree'],
+  _advertisedTreeSha: string, signal?: AbortSignal): Promise<boolean> {
+  const changedPaths = (await runGitCapture(workspacePath,
+    ['diff', '--cached', '--name-only', '--diff-filter=ACMRTUXB', '-z', 'HEAD'], signal))
+    .split('\0').filter(Boolean).map((path) => path.replaceAll('\\', '/')).sort((left, right) => left.localeCompare(right));
+  const normalizedEntries = entries.map((entry) => ({ ...entry, path: entry.path.replaceAll('\\', '/') }))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  if (new Set(normalizedEntries.map(({ path }) => path)).size !== normalizedEntries.length
+    || changedPaths.length !== normalizedEntries.length
+    || changedPaths.some((path, index) => path !== normalizedEntries[index]?.path)) return false;
+
+  let converted = 0;
+  for (const entry of normalizedEntries) {
+    const listing = await runGitCapture(workspacePath, ['ls-files', '--stage', '-z', '--', entry.path], signal);
+    const match = /^(\d{6}) ([a-f0-9]+) 0\t([\s\S]+)\0$/i.exec(listing);
+    if (!match || match[1] !== entry.mode || match[3]!.replaceAll('\\', '/') !== entry.path) return false;
+    const inspected = await inspectGitBlob(workspacePath, match[2]!, !entry.binary, signal);
+    if (inspected.sha256 === entry.sha256.toLowerCase() && inspected.sizeBytes === entry.sizeBytes) continue;
+    if (entry.binary || inspected.binary || !inspected.content || inspected.sizeBytes > LEGACY_CRLF_TEXT_MAX_BYTES) return false;
+    const crlf = convertLfCheckoutToCrlf(inspected.content);
+    if (crlf.length !== entry.sizeBytes || createHash('sha256').update(crlf).digest('hex') !== entry.sha256.toLowerCase()) return false;
+    converted += 1;
+  }
+  return converted > 0;
+}
+
+function convertLfCheckoutToCrlf(content: Buffer): Buffer {
+  const chunks: Buffer[] = []; let start = 0;
+  for (let index = 0; index < content.length; index += 1) {
+    if (content[index] !== 0x0a || (index > 0 && content[index - 1] === 0x0d)) continue;
+    chunks.push(content.subarray(start, index), Buffer.from('\r\n')); start = index + 1;
+  }
+  chunks.push(content.subarray(start));
+  return Buffer.concat(chunks);
+}
+
+async function inspectGitBlob(workspacePath: string, objectId: string, retainContent: boolean, signal?: AbortSignal): Promise<{
+  sha256: string; sizeBytes: number; binary: boolean; content?: Buffer;
+}> {
+  return await new Promise((resolveResult, reject) => {
+    const child = spawn('git', ['cat-file', 'blob', objectId], { cwd: workspacePath, stdio: ['ignore', 'pipe', 'pipe'] });
+    const hash = createHash('sha256'); const chunks: Buffer[] = []; let sizeBytes = 0; let binary = false; let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      hash.update(chunk); sizeBytes += chunk.length; if (!binary && chunk.includes(0)) binary = true;
+      if (retainContent && sizeBytes <= LEGACY_CRLF_TEXT_MAX_BYTES) chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const abort = () => child.kill('SIGTERM'); signal?.addEventListener('abort', abort, { once: true }); child.once('error', reject);
+    child.once('close', (code) => {
+      signal?.removeEventListener('abort', abort);
+      if (code !== 0) { reject(new Error(`Git blob inspection failed: ${stderr}`)); return; }
+      resolveResult({ sha256: hash.digest('hex'), sizeBytes, binary,
+        ...(retainContent && sizeBytes <= LEGACY_CRLF_TEXT_MAX_BYTES ? { content: Buffer.concat(chunks) } : {}) });
+    });
+  });
+}
+
 
 async function readIndexedPaths(workspacePath: string, signal?: AbortSignal): Promise<Set<string>> {
   return new Set((await runGitCapture(workspacePath, ['ls-files', '-z'], signal)).split('\0').filter(Boolean)

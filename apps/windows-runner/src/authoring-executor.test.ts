@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { assertReadableAuthoringCheckout, authoringPatchOutputLimit, authoringPatchTimeoutMs, authoringSemanticHash, buildRecoveredUnrealPackageAuthoringScript, buildUnrealPackageVerificationArgs, buildUnrealPackageVerificationScript, canFinalizeRecoveredUnrealResult, canResumeAuthoringCheckpoint, checkpointMatchesPacketBaseline, checkpointRecoveryScore, classifyAuthoringFailure, classifyWindowsAuthoringFailure, cleanupIgnoredUnrealRuntimeState, collectAuthoringToolVersions, collectCheckpointAuthoringProvenance, compactProcessResults, discoverUnrealProjectDirectories, hasRestorableAuthoringCheckpoint, indexedChangedPaths, isProhibitedAuthoringPath, LifecycleNativeImplementationProvider, materializeOutputs, materializePriorPatchFromIndex, missingRequiredAuthoringArtifacts, nativeImplementationPrompt, persistentOutputReferencesMatch, requiresProductionContent, retainedCheckpointGenerations, restoreCheckpointAuthoringProvenance, selectRecoveryCheckpoint, selectUnrealProjectForPackages, shouldAttemptRecoveredUnrealFinalization, type NativeAuthoringTools, unrealObjectPath, validateRequiredUnrealAssets } from './authoring-executor.js';
+import { assertReadableAuthoringCheckout, authoringPatchOutputLimit, authoringPatchTimeoutMs, authoringSemanticHash, buildRecoveredUnrealPackageAuthoringScript, buildUnrealPackageVerificationArgs, buildUnrealPackageVerificationScript, canFinalizeRecoveredUnrealResult, canResumeAuthoringCheckpoint, checkpointMatchesPacketBaseline, checkpointRecoveryScore, classifyAuthoringFailure, classifyWindowsAuthoringFailure, cleanupIgnoredUnrealRuntimeState, collectAuthoringToolVersions, collectCheckpointAuthoringProvenance, collectIndexedTree, compactProcessResults, discoverUnrealProjectDirectories, hasRestorableAuthoringCheckpoint, indexedChangedPaths, isProhibitedAuthoringPath, LifecycleNativeImplementationProvider, materializeOutputs, materializePriorPatchFromIndex, missingRequiredAuthoringArtifacts, nativeImplementationPrompt, persistentOutputReferencesMatch, requiresProductionContent, retainedCheckpointGenerations, restoreCheckpointAuthoringProvenance, selectRecoveryCheckpoint, selectUnrealProjectForPackages, shouldAttemptRecoveredUnrealFinalization, type NativeAuthoringTools, unrealObjectPath, validateRequiredUnrealAssets } from './authoring-executor.js';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -58,6 +58,29 @@ describe('native implementation provider lifecycle', () => {
 
       expect(await indexedChangedPaths(root, undefined, 'git')).toEqual(['Tests/core_sim/scenario_start_test.cpp']);
       expect(git('diff', '--cached', '--name-status', 'HEAD')).toContain('tests/core_sim/scenario_start_test.cpp');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it('publishes canonical index bytes instead of CRLF checkout bytes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgemind-index-tree-'));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+    try {
+      git('init'); git('config', 'user.email', 'fixture@example.invalid'); git('config', 'user.name', 'Fixture');
+      await writeFile(join(root, '.gitattributes'), '*.txt text eol=crlf\n');
+      await writeFile(join(root, 'scene.txt'), 'before\r\n');
+      git('add', '.'); git('commit', '-m', 'base');
+      await writeFile(join(root, 'scene.txt'), 'after\r\nsecond\r\n');
+      git('add', 'scene.txt');
+
+      const [entry] = await collectIndexedTree(root, ['scene.txt'], undefined, 'git');
+      const indexed = execFileSync('git', ['show', ':scene.txt'], { cwd: root });
+      const checkout = await readFile(join(root, 'scene.txt'));
+      expect(indexed.toString('utf8')).toBe('after\nsecond\n');
+      expect(checkout.toString('utf8')).toBe('after\r\nsecond\r\n');
+      expect(entry).toMatchObject({ path: 'scene.txt', sizeBytes: indexed.length, binary: false, mode: '100644',
+        sha256: createHash('sha256').update(indexed).digest('hex') });
+      expect(entry!.sha256).not.toBe(createHash('sha256').update(checkout).digest('hex'));
     } finally {
       await rm(root, { recursive: true, force: true });
     }

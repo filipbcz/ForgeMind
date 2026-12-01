@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { access, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { basename, dirname, posix, relative, resolve } from 'node:path';
@@ -314,7 +315,7 @@ export async function executeWindowsAuthoring(packet: WindowsAuthoringPacket, co
     await cleanupIgnoredUnrealRuntimeState(workspacePath, processes);
     await copyReviewableChangedImages(workspacePath, outputDirectory, changedPaths);
   }
-  const tree = await collectTree(workspacePath, changedPaths);
+  const tree = await collectIndexedTree(workspacePath, changedPaths, context.signal);
   const treeSha = await gitTree(workspacePath, context.signal);
   const patchResult = await spawnComplete('git.exe', ['diff', '--binary', '--no-ext-diff', '--cached', 'HEAD'], workspacePath,
     authoringPatchTimeoutMs(packet.resourcePolicy.timeoutSeconds), context.signal,
@@ -879,7 +880,7 @@ async function captureCheckpoint(packet: WindowsAuthoringPacket, workspacePath: 
   const changedPaths = await indexedChangedPaths(workspacePath, signal);
   const patchBytes = Buffer.from(patchResult.stdout, 'utf8'); const lfsObjects = await collectLfsObjects(workspacePath, changedPaths, signal);
   const outputs = outputRoot ? await collectManagedOutputs(outputRoot, packet.resourcePolicy.maxArtifactBytes) : [];
-  const tree = await collectTree(workspacePath, changedPaths);
+  const tree = await collectIndexedTree(workspacePath, changedPaths, signal);
   const checkpoint: AuthoringDiskCheckpoint = { version: 2, status, taskId: packet.taskId, inputHash: packet.inputHash,
     baseCommitSha: packet.baseCommitSha,
     ...(packet.step.priorPatch?.trim()
@@ -1426,17 +1427,46 @@ async function removeAbandonedGitIndexLock(root: string): Promise<void> {
   if (Date.now() - lock.mtimeMs >= 120_000) await rm(lockPath, { force: true });
 }
 
-async function collectTree(root: string, paths: string[]): Promise<AuthoringTreeEntry[]> {
+/** Result metadata must describe the same canonical blobs which `git
+ * write-tree` and the binary patch authenticate. Reading the Windows working
+ * tree here is incorrect because checkout conversion may expose CRLF while
+ * the index contains LF. */
+export async function collectIndexedTree(root: string, paths: string[], signal?: AbortSignal,
+  gitExecutable = 'git.exe'): Promise<AuthoringTreeEntry[]> {
+  if (paths.length === 0) return [];
+  const listed = await spawnComplete(gitExecutable, ['ls-files', '--stage', '-z', '--', ...paths], root, 30_000, signal,
+    Math.max(1_000_000, paths.length * 512));
+  if (listed.exitCode !== 0 || listed.terminationReason) {
+    throw new Error(`Could not inspect indexed result entries: ${boundedProcessFailure(listed)}`);
+  }
   const entries: AuthoringTreeEntry[] = [];
-  for (const relativePath of paths) {
-    const path = resolve(root, relativePath);
-    let info;
-    try { info = await lstat(path); } catch { continue; }
-    if (!info.isFile() && !info.isSymbolicLink()) continue;
-    const content = info.isSymbolicLink() ? Buffer.from(await realpath(path)) : await readFile(path);
-    entries.push({ path: relativePath.replaceAll('\\', '/'), kind: info.isSymbolicLink() ? 'symlink' : 'file',
-      sha256: createHash('sha256').update(content).digest('hex'), sizeBytes: content.length, binary: content.includes(0),
-      mode: info.isSymbolicLink() ? '120000' : (info.mode & 0o111) ? '100755' : '100644' });
+  for (const record of listed.stdout.split('\0').filter(Boolean)) {
+    const match = /^(\d{6}) ([a-f0-9]+) 0\t([\s\S]+)$/i.exec(record);
+    if (!match) throw new Error('Could not parse an indexed result entry.');
+    const [, mode, objectId, rawPath] = match;
+    // A Gitlink is a directory in the checkout, so it was never part of the
+    // file payload manifest and has no blob content to hash here.
+    if (mode === '160000') continue;
+    const inspected = await inspectIndexedBlob(root, objectId!, signal, gitExecutable);
+    entries.push({ path: rawPath!.replaceAll('\\', '/'), kind: mode === '120000' ? 'symlink' : 'file',
+      sha256: inspected.sha256, sizeBytes: inspected.sizeBytes, binary: inspected.binary, mode: mode! });
   }
   return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+async function inspectIndexedBlob(root: string, objectId: string, signal?: AbortSignal,
+  gitExecutable = 'git.exe'): Promise<{ sha256: string; sizeBytes: number; binary: boolean }> {
+  return await new Promise((resolveResult, reject) => {
+    const child = spawn(gitExecutable, ['cat-file', 'blob', objectId], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    const hash = createHash('sha256'); let sizeBytes = 0; let binary = false; let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => { hash.update(chunk); sizeBytes += chunk.length; if (!binary && chunk.includes(0)) binary = true; });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const abort = () => child.kill(); signal?.addEventListener('abort', abort, { once: true });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      signal?.removeEventListener('abort', abort);
+      if (code !== 0) { reject(new Error(`Could not read indexed result blob ${objectId}: ${stderr.trim() || `exit ${code}`}`)); return; }
+      resolveResult({ sha256: hash.digest('hex'), sizeBytes, binary });
+    });
+  });
 }

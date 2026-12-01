@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { join, resolve } from 'node:path';
 import { access, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { simpleGit } from 'simple-git';
 
@@ -3571,6 +3571,36 @@ describe('real-engine authoring packet classification', () => {
       await replaceGitPatch(workspace, '', Buffer.from(patch, 'utf8'));
       expect((await git.diff(['--cached', '--name-only'])).trim()).toBe('scene.txt');
       expect((await git.show([':scene.txt'])).trim()).toBe('after');
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+  it('accepts a legacy Windows tree only when its identity is fully explained by CRLF checkout conversion', async () => {
+    const workspace = join(tmpdir(), `forgemind-crlf-result-${randomUUID()}`);
+    await mkdir(workspace);
+    try {
+      const git = simpleGit({ baseDir: workspace });
+      await git.init(); await git.addConfig('user.name', 'ForgeMind Test'); await git.addConfig('user.email', 'test@forgemind.local');
+      await writeFile(join(workspace, '.gitattributes'), '*.txt text eol=crlf\n');
+      await writeFile(join(workspace, 'scene.txt'), 'before\r\n');
+      await git.add('.'); await git.commit('base');
+      const checkoutBytes = Buffer.from('after\r\nsecond\r\n');
+      await writeFile(join(workspace, 'scene.txt'), checkoutBytes); await git.add('scene.txt');
+      const canonicalObject = (await git.raw(['rev-parse', ':scene.txt'])).trim();
+      const crlfObject = (await git.raw(['hash-object', '--no-filters', '-w', 'scene.txt'])).trim();
+      await git.raw(['update-index', '--cacheinfo', '100644', crlfObject, 'scene.txt']);
+      const legacyTree = (await git.raw(['write-tree'])).trim();
+      await git.raw(['update-index', '--cacheinfo', '100644', canonicalObject, 'scene.txt']);
+      const entry = { path: 'scene.txt', kind: 'file' as const, mode: '100644', binary: false,
+        sizeBytes: checkoutBytes.length, sha256: createHash('sha256').update(checkoutBytes).digest('hex') };
+
+      const { verifyLegacyWindowsCrlfResultTree } = await import('./db-worker.js');
+      await expect(verifyLegacyWindowsCrlfResultTree(workspace, [entry], legacyTree)).resolves.toBe(true);
+      await expect(verifyLegacyWindowsCrlfResultTree(workspace, [{ ...entry, sha256: '0'.repeat(64) }], legacyTree)).resolves.toBe(false);
+      // Old runners could retain a stale checkpoint tree identity. Once every
+      // path and content hash proves the CRLF-only mismatch, the patch-derived
+      // canonical tree is authoritative.
+      await expect(verifyLegacyWindowsCrlfResultTree(workspace, [entry], '0'.repeat(40))).resolves.toBe(true);
     } finally {
       await rm(workspace, { recursive: true, force: true });
     }
