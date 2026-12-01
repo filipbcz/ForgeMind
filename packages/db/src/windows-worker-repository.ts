@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { Client as PostgreSqlClient, type QueryArrayConfig } from 'pg';
 import { canonicalizeWorkerProbeEvidence, deferLegacyWindowsExecutionPacket, isWindowsAuthoringPacket, isWindowsAuthoringResult, isWindowsExecutionPacket, isWindowsExecutionResult, reconcileRealEngineEvidence, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, WINDOWS_DEVICE_OFFLINE_AFTER_MS } from '@forgemind/core';
 import type {
   WorkerCapability, WorkerProbeEvidence, WindowsExecutionJob, WindowsExecutionLease,
@@ -278,6 +279,33 @@ export class WindowsWorkerRepository {
   }
 
   async readAuthoringBlob(jobId: string, sha256: string): Promise<Buffer | undefined> {
+    const identity = { jobId, sha256: sha256.toLowerCase() };
+    const metadata = await this.prisma.windowsAuthoringBlob.findUnique({
+      where: { jobId_sha256: identity }, select: { sizeBytes: true }
+    });
+    if (!metadata) return undefined;
+    const sizeBytes = Number(metadata.sizeBytes);
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl && sizeBytes >= 8 * 1024 * 1024) {
+      // Prisma transports Bytes through its JSON protocol, which amplifies a
+      // 100+ MB Unreal patch to roughly a gigabyte of transient allocations on
+      // ARM. PostgreSQL's binary result format returns the bytea payload as one
+      // Buffer without the base64/string copies.
+      const client = new PostgreSqlClient({ connectionString: databaseUrl, application_name: 'forgemind-authoring-blob-reader' });
+      try {
+        await client.connect();
+        const config = {
+          text: 'SELECT content FROM windows_authoring_blobs WHERE job_id = $1 AND sha256 = $2',
+          values: [identity.jobId, identity.sha256], rowMode: 'array', binary: true
+        } as unknown as QueryArrayConfig<[string, string]>;
+        const query = await client.query<[Buffer], [string, string]>(config);
+        const content = query.rows[0]?.[0];
+        if (content === undefined) return undefined;
+        return Buffer.isBuffer(content) ? content : Buffer.from(content);
+      } finally {
+        await client.end();
+      }
+    }
     const blob = await this.prisma.windowsAuthoringBlob.findUnique({
       where: { jobId_sha256: { jobId, sha256: sha256.toLowerCase() } },
       select: { content: true }

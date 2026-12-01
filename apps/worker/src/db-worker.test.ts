@@ -3575,6 +3575,13 @@ describe('real-engine authoring packet classification', () => {
       await rm(workspace, { recursive: true, force: true });
     }
   });
+  it('recognizes an already materialized content-addressed authoring patch', async () => {
+    const { isMaterializedReusablePatch } = await import('./db-worker.js');
+    const patch = Buffer.from('binary patch'); const sha256 = createHash('sha256').update(patch).digest('hex');
+    expect(isMaterializedReusablePatch(patch.length, sha256, { sizeBytes: patch.length, sha256 })).toBe(true);
+    expect(isMaterializedReusablePatch(patch.length + 1, sha256, { sizeBytes: patch.length, sha256 })).toBe(false);
+    expect(isMaterializedReusablePatch(patch.length, undefined, { sizeBytes: patch.length, sha256 })).toBe(false);
+  });
   it('accepts a legacy Windows tree only when its identity is fully explained by CRLF checkout conversion', async () => {
     const workspace = join(tmpdir(), `forgemind-crlf-result-${randomUUID()}`);
     await mkdir(workspace);

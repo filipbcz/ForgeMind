@@ -195,14 +195,18 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     result.failure?.retryable ?? false,
     result.failure?.kind ?? 'unknown'
   );
-  const patchBytes = result.patchBlobSha256
+  const priorPatchSize = Buffer.byteLength(priorPatch, 'utf8');
+  const priorPatchHash = priorPatchSize > 0 ? createHash('sha256').update(priorPatch, 'utf8').digest('hex') : undefined;
+  const materializedReusablePatch = reusableResult !== undefined && isMaterializedReusablePatch(priorPatchSize, priorPatchHash, result.resultBundle);
+  const patchBytes = materializedReusablePatch ? undefined : result.patchBlobSha256
     ? await readAuthoringPayload(windowsWorkers, result.jobId, {
       sha256: result.patchBlobSha256, sizeBytes: result.resultBundle.sizeBytes, blobSha256: result.patchBlobSha256
     }, 'Git binary patch')
     : Buffer.from(result.patch, 'utf8');
-  const patchHash = createHash('sha256').update(patchBytes).digest('hex');
+  const patchSize = patchBytes?.length ?? priorPatchSize;
+  const patchHash = patchBytes ? createHash('sha256').update(patchBytes).digest('hex') : priorPatchHash;
   if (result.resultBundle.version !== 1 || result.resultBundle.format !== 'git-binary-patch'
-    || result.resultBundle.sizeBytes !== patchBytes.length || result.resultBundle.sha256.toLowerCase() !== patchHash) {
+    || result.resultBundle.sizeBytes !== patchSize || result.resultBundle.sha256.toLowerCase() !== patchHash) {
     throw new Error('Windows result reconciliation failed: result bundle hash or size does not match its binary patch.');
   }
   for (const object of result.resultBundle.lfsObjects) {
@@ -224,7 +228,8 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     }
     outputPayloads.set(output.sha256.toLowerCase(), content);
   }
-  await replaceGitPatch(input.workspacePath, priorPatch, patchBytes, input.signal);
+  if (materializedReusablePatch) await runGitCapture(input.workspacePath, ['add', '-A'], input.signal);
+  else await replaceGitPatch(input.workspacePath, priorPatch, patchBytes!, input.signal);
   await verifyWindowsResultTree(input.workspacePath, result, input.signal);
   if (result.resultBundle.lfsObjects.length > 0) {
     const supplied = new Set(result.resultBundle.lfsObjects.map(({ oid }) => oid.toLowerCase()));
@@ -245,10 +250,15 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
   outputEvidence.push(...persistentEvidence);
   const reviewNotice = result.contentAssessment.productionReviewRequired
     ? '\n\nProduction-content review required: technical loadability and provenance passed, but these signals do not approve visual or domain quality.' : '';
-  return { outcome: patchBytes.length > 0 ? 'changes_made' : 'already_satisfied',
+  return { outcome: patchSize > 0 ? 'changes_made' : 'already_satisfied',
     summary: `${outputEvidence.length > 0 ? `${result.summary}\n\nManaged output evidence: ${outputEvidence.join(', ')}` : result.summary}${reviewNotice}`,
     changedFiles, evidenceFiles: outputEvidence, diffStat: { filesChanged: changedFiles.length, insertions: 0, deletions: 0 },
     validationChecks: [], architectureUpdate: undefined };
+}
+
+export function isMaterializedReusablePatch(sizeBytes: number, sha256: string | undefined,
+  bundle: Pick<WindowsAuthoringResult['resultBundle'], 'sizeBytes' | 'sha256'>): boolean {
+  return sizeBytes === bundle.sizeBytes && sha256 !== undefined && sha256 === bundle.sha256.toLowerCase();
 }
 
 export function createWindowsAuthoringInputHash(input: {
