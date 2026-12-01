@@ -183,9 +183,20 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     ...(realEngineEvidence ? { realEngineEvidence } : {}),
     authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' }
   };
+  let verifiedMaterializedResult = false;
   const reusableResult = await (windowsWorkers as WindowsWorkerRepository & {
-    findReusableAuthoringResult(request: WindowsAuthoringPacket): Promise<WindowsAuthoringResult | undefined>;
-  }).findReusableAuthoringResult(packet);
+    findReusableAuthoringResult(request: WindowsAuthoringPacket, options?: {
+      verifyMaterialized?: (result: WindowsAuthoringResult) => Promise<boolean>;
+    }): Promise<WindowsAuthoringResult | undefined>;
+  }).findReusableAuthoringResult(packet, { verifyMaterialized: async (candidate) => {
+    try {
+      await verifyWindowsResultTree(input.workspacePath, candidate, input.signal);
+      verifiedMaterializedResult = true;
+      return true;
+    } catch {
+      return false;
+    }
+  } });
   if (!reusableResult) {
     await windowsWorkers.enqueueAuthoring({ id: jobId, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId, requiredCapabilities, packet });
   }
@@ -197,7 +208,8 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
   );
   const priorPatchSize = Buffer.byteLength(priorPatch, 'utf8');
   const priorPatchHash = priorPatchSize > 0 ? createHash('sha256').update(priorPatch, 'utf8').digest('hex') : undefined;
-  const materializedReusablePatch = reusableResult !== undefined && isMaterializedReusablePatch(priorPatchSize, priorPatchHash, result.resultBundle);
+  const materializedReusablePatch = reusableResult !== undefined
+    && (verifiedMaterializedResult || isMaterializedReusablePatch(priorPatchSize, priorPatchHash, result.resultBundle));
   const patchBytes = materializedReusablePatch ? undefined : result.patchBlobSha256
     ? await readAuthoringPayload(windowsWorkers, result.jobId, {
       sha256: result.patchBlobSha256, sizeBytes: result.resultBundle.sizeBytes, blobSha256: result.patchBlobSha256

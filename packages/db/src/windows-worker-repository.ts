@@ -76,15 +76,19 @@ export interface EnqueueWindowsAuthoringInput extends Omit<EnqueueWindowsExecuti
   packet: WindowsAuthoringPacket;
 }
 
+export function hasSameWindowsAuthoringScope(previous: WindowsAuthoringPacket, request: WindowsAuthoringPacket): boolean {
+  return previous.projectId === request.projectId && previous.taskId === request.taskId
+    && previous.repository === request.repository && previous.baseCommitSha === request.baseCommitSha
+    && previous.step.prompt === request.step.prompt
+    && JSON.stringify(previous.step.acceptanceCriteria) === JSON.stringify(request.step.acceptanceCriteria)
+    && JSON.stringify(previous.executionIntent) === JSON.stringify(request.executionIntent)
+    && JSON.stringify(previous.artifactExpectations) === JSON.stringify(request.artifactExpectations)
+    && JSON.stringify(previous.contentPolicy) === JSON.stringify(request.contentPolicy);
+}
+
 export function canReuseWindowsAuthoringResult(previous: WindowsAuthoringPacket,
   request: WindowsAuthoringPacket, result: import('@forgemind/core').WindowsAuthoringResult): boolean {
-  if (result.status !== 'succeeded' || previous.projectId !== request.projectId || previous.taskId !== request.taskId
-    || previous.repository !== request.repository || previous.baseCommitSha !== request.baseCommitSha
-    || previous.step.prompt !== request.step.prompt
-    || JSON.stringify(previous.step.acceptanceCriteria) !== JSON.stringify(request.step.acceptanceCriteria)
-    || JSON.stringify(previous.executionIntent) !== JSON.stringify(request.executionIntent)
-    || JSON.stringify(previous.artifactExpectations) !== JSON.stringify(request.artifactExpectations)
-    || JSON.stringify(previous.contentPolicy) !== JSON.stringify(request.contentPolicy)) return false;
+  if (result.status !== 'succeeded' || !hasSameWindowsAuthoringScope(previous, request)) return false;
   const currentPatch = request.step.priorPatch ?? '';
   return currentPatch === (previous.step.priorPatch ?? '')
     || createHash('sha256').update(currentPatch, 'utf8').digest('hex') === result.resultBundle.sha256.toLowerCase();
@@ -239,7 +243,9 @@ export class WindowsWorkerRepository {
   /** Reuses completed native work when only server-side reconciliation or
    * delivery failed. This avoids another AI turn, Unreal pass, and artifact
    * upload for the same semantic task result. */
-  async findReusableAuthoringResult(request: WindowsAuthoringPacket): Promise<import('@forgemind/core').WindowsAuthoringResult | undefined> {
+  async findReusableAuthoringResult(request: WindowsAuthoringPacket, options: {
+    verifyMaterialized?: (result: import('@forgemind/core').WindowsAuthoringResult) => Promise<boolean>;
+  } = {}): Promise<import('@forgemind/core').WindowsAuthoringResult | undefined> {
     const jobs = await this.prisma.windowsExecutionJob.findMany({
       where: { projectId: request.projectId, taskId: request.taskId, status: 'succeeded', pendingPhase: 'author' },
       select: { packet: true }, orderBy: { updatedAt: 'desc' }, take: 10
@@ -249,6 +255,12 @@ export class WindowsWorkerRepository {
       const previous = job.packet as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };
       if (!previous.authoringResult || !isWindowsAuthoringResult(previous.authoringResult)) continue;
       if (canReuseWindowsAuthoringResult(previous, request, previous.authoringResult)) return previous.authoringResult;
+      // Git can serialize two patches for the same staged tree differently
+      // (notably after legacy Windows CRLF canonicalization). Reuse is still
+      // safe when the caller proves that its current index is the authenticated
+      // result tree. A merely similar prompt or patch is never enough.
+      if (hasSameWindowsAuthoringScope(previous, request)
+        && options.verifyMaterialized && await options.verifyMaterialized(previous.authoringResult)) return previous.authoringResult;
     }
     return undefined;
   }

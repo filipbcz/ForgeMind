@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { canReuseWindowsAuthoringResult, WindowsWorkerRepository } from './windows-worker-repository.js';
+import { canReuseWindowsAuthoringResult, hasSameWindowsAuthoringScope, WindowsWorkerRepository } from './windows-worker-repository.js';
 
 const packetDigest = 'a'.repeat(64);
 const queuedPacket = {
@@ -41,6 +41,42 @@ describe('WindowsWorkerRepository capability leases', () => {
     expect(canReuseWindowsAuthoringResult(packet, retry, result)).toBe(true);
     expect(canReuseWindowsAuthoringResult(packet, { ...retry, step: { ...retry.step, acceptanceCriteria: ['Different scope'] } }, result)).toBe(false);
     expect(canReuseWindowsAuthoringResult(packet, { ...retry, baseCommitSha: 'c'.repeat(40) }, result)).toBe(false);
+    const equivalentTreeWithDifferentPatchSerialization = { ...retry,
+      step: { ...retry.step, priorPatch: `${authoredPatch}\n` } };
+    expect(canReuseWindowsAuthoringResult(packet, equivalentTreeWithDifferentPatchSerialization, result)).toBe(false);
+    expect(hasSameWindowsAuthoringScope(packet, equivalentTreeWithDifferentPatchSerialization)).toBe(true);
+  });
+
+  it('reuses a differently serialized patch only after the caller verifies the materialized tree', async () => {
+    const emptySha = createHash('sha256').update('').digest('hex');
+    const packet: any = { kind: 'authoring', protocolVersion: 2, projectId: 'project_1', taskId: 'task_1', runId: 'old_run',
+      jobId: 'old_job', leaseId: 'old_lease', repository: 'owner/repo', sourceUrl: 'https://example.test/repo.git',
+      baseCommitSha: 'b'.repeat(40), workspaceRoot: 'runner-managed', artifactRoot: 'runner-managed',
+      step: { prompt: 'Author scene', acceptanceCriteria: ['Scene loads'], priorPatch: '' },
+      operations: [{ id: 'implementation', kind: 'tool', tool: 'ai-implementation', arguments: {}, rationale: 'Implement.' }],
+      executionIntent: { executor: 'windows', requiredCapabilities: ['windows', 'unreal'], requiresUnrealAuthoring: true,
+        artifactKinds: ['repository', 'unreal-assets'], networkAccess: 'none', persistentOutputPaths: [], minimumFreeSpaceBytes: 0 },
+      requiredCapabilities: ['windows'], managedRoots: ['.'], checkpoints: [], artifactExpectations: [],
+      contentPolicy: { requiresUnrealAssets: true, prohibitedDatasetExtensions: [], maxUnclassifiedFileBytes: 1024 },
+      resourcePolicy: { timeoutSeconds: 60, maxLogBytes: 1024, maxArtifactBytes: 1024 }, nonce: 'n', inputHash: 'a'.repeat(64),
+      authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' } };
+    const result: any = { kind: 'authoring-result', protocolVersion: 2, projectId: packet.projectId, taskId: packet.taskId,
+      runId: packet.runId, jobId: packet.jobId, leaseId: packet.leaseId, deviceId: 'device_1', sessionId: 'session_1', nonce: packet.nonce,
+      inputHash: packet.inputHash, baseCommitSha: packet.baseCommitSha, resultTreeSha: 'c'.repeat(40), tree: [], patch: '',
+      resultBundle: { version: 1, format: 'git-binary-patch', sha256: emptySha, sizeBytes: 0, lfsObjects: [], outputs: [] },
+      completedOperationIds: ['implementation'], checkpointIds: [], artifacts: [], processes: [], status: 'succeeded',
+      contentAssessment: { technicalVerification: 'passed', productionReviewRequired: false, rationale: 'Verified.' },
+      startedAt: '2026-09-01T00:00:00Z', completedAt: '2026-09-01T00:01:00Z', summary: 'done' };
+    const repository = new WindowsWorkerRepository({ windowsExecutionJob: { findMany: vi.fn(async () => [{
+      packet: { ...packet, authoringResult: result }
+    }]) } } as any);
+    const request = { ...packet, runId: 'new_run', jobId: 'new_job', step: { ...packet.step, priorPatch: 'different patch bytes' } };
+    const rejectedVerification = vi.fn(async () => false);
+    await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: rejectedVerification })).resolves.toBeUndefined();
+    expect(rejectedVerification).toHaveBeenCalledOnce();
+    const acceptedVerification = vi.fn(async () => true);
+    await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: acceptedVerification })).resolves.toBe(result);
+    expect(acceptedVerification).toHaveBeenCalledOnce();
   });
 
   it('persists live authoring progress only through the matching active lifecycle lease', async () => {
