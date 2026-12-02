@@ -3608,6 +3608,37 @@ describe('real-engine authoring packet classification', () => {
       // path and content hash proves the CRLF-only mismatch, the patch-derived
       // canonical tree is authoritative.
       await expect(verifyLegacyWindowsCrlfResultTree(workspace, [entry], '0'.repeat(40))).resolves.toBe(true);
+
+      const patch = await git.diff(['--cached', '--binary', '--full-index', 'HEAD']);
+      expect(await git.diff(['--binary', '--no-ext-diff', 'HEAD'])).not.toBe(patch);
+      await git.raw(['read-tree', 'HEAD']); // Model a restored but unstaged checkout.
+      const { implementThroughWindowsLease } = await import('./db-worker.js');
+      type AuthoringRepository = Parameters<typeof implementThroughWindowsLease>[0];
+      const result = {
+        status: 'succeeded', resultTreeSha: legacyTree, tree: [entry], patch,
+        resultBundle: { version: 1, format: 'git-binary-patch', sizeBytes: Buffer.byteLength(patch),
+          sha256: createHash('sha256').update(patch).digest('hex'), lfsObjects: [], outputs: [] },
+        processes: [], contentAssessment: { productionReviewRequired: false }, summary: 'Recovered.'
+      } as NonNullable<Awaited<ReturnType<AuthoringRepository['findReusableAuthoringResult']>>>;
+      const enqueueAuthoring = vi.fn();
+      const unexpectedJob = async () => { throw new Error('Expected to reuse the existing authoring result'); };
+      const input = {
+        project: { id: 'p', githubOwner: 'owner', githubRepo: 'repo' },
+        taskId: 't', taskRunId: 'run', workspacePath: workspace, prompt: 'Author scene', acceptanceCriteria: ['Scene loads'],
+        baseCommitSha: (await git.revparse(['HEAD'])).trim(),
+        executionIntent: { executor: 'windows', requiredCapabilities: ['windows', 'unreal'],
+          artifactKinds: ['repository', 'unreal-assets'], networkAccess: 'none', requiresUnrealAuthoring: true,
+          persistentOutputPaths: [], minimumFreeSpaceBytes: 0 }
+      } satisfies Omit<Parameters<typeof implementThroughWindowsLease>[1], 'project'> & { project: object };
+      await expect(implementThroughWindowsLease({
+        enqueueAuthoring,
+        readAuthoringBlob: unexpectedJob,
+        waitForAuthoringResult: unexpectedJob,
+        findReusableAuthoringResult: async (_packet, options) => await options?.verifyMaterialized?.(result) ? result : undefined
+      }, {
+        ...input, project: input.project as Parameters<typeof implementThroughWindowsLease>[1]['project']
+      })).resolves.toMatchObject({ outcome: 'changes_made', changedFiles: ['scene.txt'] });
+      expect(enqueueAuthoring).not.toHaveBeenCalled();
     } finally {
       await rm(workspace, { recursive: true, force: true });
     }

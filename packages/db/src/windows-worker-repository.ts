@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { Client as PostgreSqlClient, type QueryArrayConfig } from 'pg';
 import { canonicalizeWorkerProbeEvidence, deferLegacyWindowsExecutionPacket, isWindowsAuthoringPacket, isWindowsAuthoringResult, isWindowsExecutionPacket, isWindowsExecutionResult, reconcileRealEngineEvidence, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, WINDOWS_DEVICE_OFFLINE_AFTER_MS } from '@forgemind/core';
@@ -80,18 +81,12 @@ export function hasSameWindowsAuthoringScope(previous: WindowsAuthoringPacket, r
   return previous.projectId === request.projectId && previous.taskId === request.taskId
     && previous.repository === request.repository && previous.baseCommitSha === request.baseCommitSha
     && previous.step.prompt === request.step.prompt
-    && JSON.stringify(previous.step.acceptanceCriteria) === JSON.stringify(request.step.acceptanceCriteria)
-    && JSON.stringify(previous.executionIntent) === JSON.stringify(request.executionIntent)
-    && JSON.stringify(previous.artifactExpectations) === JSON.stringify(request.artifactExpectations)
-    && JSON.stringify(previous.contentPolicy) === JSON.stringify(request.contentPolicy);
-}
-
-export function canReuseWindowsAuthoringResult(previous: WindowsAuthoringPacket,
-  request: WindowsAuthoringPacket, result: import('@forgemind/core').WindowsAuthoringResult): boolean {
-  if (result.status !== 'succeeded' || !hasSameWindowsAuthoringScope(previous, request)) return false;
-  const currentPatch = request.step.priorPatch ?? '';
-  return currentPatch === (previous.step.priorPatch ?? '')
-    || createHash('sha256').update(currentPatch, 'utf8').digest('hex') === result.resultBundle.sha256.toLowerCase();
+    && previous.step.previousValidationError === request.step.previousValidationError
+    && isDeepStrictEqual(previous.step.previousReviewBlockers, request.step.previousReviewBlockers)
+    && isDeepStrictEqual(previous.step.acceptanceCriteria, request.step.acceptanceCriteria)
+    && isDeepStrictEqual(previous.executionIntent, request.executionIntent)
+    && isDeepStrictEqual(previous.artifactExpectations, request.artifactExpectations)
+    && isDeepStrictEqual(previous.contentPolicy, request.contentPolicy);
 }
 
 export interface ClaimedWindowsExecution {
@@ -249,30 +244,31 @@ export class WindowsWorkerRepository {
     // Project the large prior patch out inside PostgreSQL. Loading several
     // 100+ MB JSON packets through Prisma can multiply memory use enough to
     // exhaust a small production host before tree verification even starts.
-    // Reusable protocol-v2 results keep the patch in content-addressed blob
-    // storage, so only their compact authenticated manifests are needed here.
-    const jobs = await this.prisma.$queryRaw<Array<{ packet: Prisma.JsonValue }>>(Prisma.sql`
-      SELECT packet #- '{step,priorPatch}' AS packet
+    // Keep the prior patch's digest so an omitted string cannot be mistaken
+    // for an empty patch. Modern results already store their output by hash.
+    const jobs = await this.prisma.$queryRaw<Array<{ packet: Prisma.JsonValue; priorPatchSha: string }>>(Prisma.sql`
+      SELECT packet #- '{step,priorPatch}' AS packet,
+        encode(sha256(convert_to(COALESCE(packet #>> '{step,priorPatch}', ''), 'UTF8')), 'hex') AS "priorPatchSha"
       FROM "windows_execution_jobs"
       WHERE "project_id" = ${request.projectId}
         AND "task_id" = ${request.taskId}
         AND status = 'succeeded'
         AND "pending_phase" = 'author'
-        AND packet->'authoringResult'->>'patchBlobSha256' IS NOT NULL
       ORDER BY "updated_at" DESC
       LIMIT 10
     `);
+    const currentPatchSha = createHash('sha256').update(request.step.priorPatch ?? '', 'utf8').digest('hex');
     for (const job of jobs) {
       if (!isWindowsAuthoringPacket(job.packet)) continue;
       const previous = job.packet as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };
-      if (!previous.authoringResult || !isWindowsAuthoringResult(previous.authoringResult)) continue;
-      if (canReuseWindowsAuthoringResult(previous, request, previous.authoringResult)) return previous.authoringResult;
+      const result = previous.authoringResult;
+      if (!isWindowsAuthoringResult(result) || result.status !== 'succeeded' || !hasSameWindowsAuthoringScope(previous, request)) continue;
+      if (currentPatchSha === job.priorPatchSha || currentPatchSha === result.resultBundle.sha256.toLowerCase()) return result;
       // Git can serialize two patches for the same staged tree differently
       // (notably after legacy Windows CRLF canonicalization). Reuse is still
       // safe when the caller proves that its current index is the authenticated
       // result tree. A merely similar prompt or patch is never enough.
-      if (hasSameWindowsAuthoringScope(previous, request)
-        && options.verifyMaterialized && await options.verifyMaterialized(previous.authoringResult)) return previous.authoringResult;
+      if (options.verifyMaterialized && await options.verifyMaterialized(result)) return result;
     }
     return undefined;
   }

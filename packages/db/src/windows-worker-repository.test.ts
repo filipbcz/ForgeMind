@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { canReuseWindowsAuthoringResult, hasSameWindowsAuthoringScope, WindowsWorkerRepository } from './windows-worker-repository.js';
+import { hasSameWindowsAuthoringScope, WindowsWorkerRepository } from './windows-worker-repository.js';
 
 const packetDigest = 'a'.repeat(64);
 const queuedPacket = {
@@ -36,14 +36,13 @@ describe('WindowsWorkerRepository capability leases', () => {
       contentPolicy: { requiresUnrealAssets: true }, requiredCapabilities: ['windows'], managedRoots: ['.'], checkpoints: [], operations: [],
       resourcePolicy: { timeoutSeconds: 1, maxLogBytes: 1, maxArtifactBytes: 1 }, nonce: 'n', inputHash: 'a'.repeat(64),
       authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' } };
-    const result: any = { status: 'succeeded', resultBundle: { sha256: createHash('sha256').update(authoredPatch).digest('hex') } };
     const retry = { ...packet, runId: 'new_run', jobId: 'new_job', step: { ...packet.step, priorPatch: authoredPatch } };
-    expect(canReuseWindowsAuthoringResult(packet, retry, result)).toBe(true);
-    expect(canReuseWindowsAuthoringResult(packet, { ...retry, step: { ...retry.step, acceptanceCriteria: ['Different scope'] } }, result)).toBe(false);
-    expect(canReuseWindowsAuthoringResult(packet, { ...retry, baseCommitSha: 'c'.repeat(40) }, result)).toBe(false);
+    expect(hasSameWindowsAuthoringScope(packet, retry)).toBe(true);
+    expect(hasSameWindowsAuthoringScope(packet, { ...retry, step: { ...retry.step, acceptanceCriteria: ['Different scope'] } })).toBe(false);
+    expect(hasSameWindowsAuthoringScope(packet, { ...retry, step: { ...retry.step, previousReviewBlockers: ['Fix the missing asset'] } })).toBe(false);
+    expect(hasSameWindowsAuthoringScope(packet, { ...retry, baseCommitSha: 'c'.repeat(40) })).toBe(false);
     const equivalentTreeWithDifferentPatchSerialization = { ...retry,
       step: { ...retry.step, priorPatch: `${authoredPatch}\n` } };
-    expect(canReuseWindowsAuthoringResult(packet, equivalentTreeWithDifferentPatchSerialization, result)).toBe(false);
     expect(hasSameWindowsAuthoringScope(packet, equivalentTreeWithDifferentPatchSerialization)).toBe(true);
   });
 
@@ -67,16 +66,21 @@ describe('WindowsWorkerRepository capability leases', () => {
       completedOperationIds: ['implementation'], checkpointIds: [], artifacts: [], processes: [], status: 'succeeded',
       contentAssessment: { technicalVerification: 'passed', productionReviewRequired: false, rationale: 'Verified.' },
       startedAt: '2026-09-01T00:00:00Z', completedAt: '2026-09-01T00:01:00Z', summary: 'done' };
-    const queryRaw = vi.fn(async () => [{ packet: { ...packet, authoringResult: result } }]);
+    const storedInputSha = createHash('sha256').update('stored input patch').digest('hex');
+    const queryRaw = vi.fn(async () => [{ packet: { ...packet, authoringResult: result }, priorPatchSha: storedInputSha }]);
     const repository = new WindowsWorkerRepository({ $queryRaw: queryRaw } as any);
-    const request = { ...packet, runId: 'new_run', jobId: 'new_job', step: { ...packet.step, priorPatch: 'different patch bytes' } };
+    const request = { ...packet, runId: 'new_run', jobId: 'new_job',
+      contentPolicy: { maxUnclassifiedFileBytes: 1024, requiresUnrealAssets: true, prohibitedDatasetExtensions: [] },
+      step: { ...packet.step, priorPatch: 'different patch bytes' } };
     const rejectedVerification = vi.fn(async () => false);
     await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: rejectedVerification })).resolves.toBeUndefined();
     expect(rejectedVerification).toHaveBeenCalledOnce();
     const acceptedVerification = vi.fn(async () => true);
     await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: acceptedVerification })).resolves.toBe(result);
     expect(acceptedVerification).toHaveBeenCalledOnce();
-    expect(queryRaw).toHaveBeenCalledTimes(2);
+    await expect(repository.findReusableAuthoringResult({
+      ...request, step: { ...request.step, priorPatch: 'stored input patch' }
+    })).resolves.toBe(result);
   });
 
   it('persists live authoring progress only through the matching active lifecycle lease', async () => {
