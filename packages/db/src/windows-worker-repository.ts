@@ -246,10 +246,22 @@ export class WindowsWorkerRepository {
   async findReusableAuthoringResult(request: WindowsAuthoringPacket, options: {
     verifyMaterialized?: (result: import('@forgemind/core').WindowsAuthoringResult) => Promise<boolean>;
   } = {}): Promise<import('@forgemind/core').WindowsAuthoringResult | undefined> {
-    const jobs = await this.prisma.windowsExecutionJob.findMany({
-      where: { projectId: request.projectId, taskId: request.taskId, status: 'succeeded', pendingPhase: 'author' },
-      select: { packet: true }, orderBy: { updatedAt: 'desc' }, take: 10
-    });
+    // Project the large prior patch out inside PostgreSQL. Loading several
+    // 100+ MB JSON packets through Prisma can multiply memory use enough to
+    // exhaust a small production host before tree verification even starts.
+    // Reusable protocol-v2 results keep the patch in content-addressed blob
+    // storage, so only their compact authenticated manifests are needed here.
+    const jobs = await this.prisma.$queryRaw<Array<{ packet: Prisma.JsonValue }>>(Prisma.sql`
+      SELECT packet #- '{step,priorPatch}' AS packet
+      FROM "windows_execution_jobs"
+      WHERE "project_id" = ${request.projectId}
+        AND "task_id" = ${request.taskId}
+        AND status = 'succeeded'
+        AND "pending_phase" = 'author'
+        AND packet->'authoringResult'->>'patchBlobSha256' IS NOT NULL
+      ORDER BY "updated_at" DESC
+      LIMIT 10
+    `);
     for (const job of jobs) {
       if (!isWindowsAuthoringPacket(job.packet)) continue;
       const previous = job.packet as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };

@@ -67,9 +67,8 @@ describe('WindowsWorkerRepository capability leases', () => {
       completedOperationIds: ['implementation'], checkpointIds: [], artifacts: [], processes: [], status: 'succeeded',
       contentAssessment: { technicalVerification: 'passed', productionReviewRequired: false, rationale: 'Verified.' },
       startedAt: '2026-09-01T00:00:00Z', completedAt: '2026-09-01T00:01:00Z', summary: 'done' };
-    const repository = new WindowsWorkerRepository({ windowsExecutionJob: { findMany: vi.fn(async () => [{
-      packet: { ...packet, authoringResult: result }
-    }]) } } as any);
+    const queryRaw = vi.fn(async () => [{ packet: { ...packet, authoringResult: result } }]);
+    const repository = new WindowsWorkerRepository({ $queryRaw: queryRaw } as any);
     const request = { ...packet, runId: 'new_run', jobId: 'new_job', step: { ...packet.step, priorPatch: 'different patch bytes' } };
     const rejectedVerification = vi.fn(async () => false);
     await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: rejectedVerification })).resolves.toBeUndefined();
@@ -77,6 +76,7 @@ describe('WindowsWorkerRepository capability leases', () => {
     const acceptedVerification = vi.fn(async () => true);
     await expect(repository.findReusableAuthoringResult(request, { verifyMaterialized: acceptedVerification })).resolves.toBe(result);
     expect(acceptedVerification).toHaveBeenCalledOnce();
+    expect(queryRaw).toHaveBeenCalledTimes(2);
   });
 
   it('persists live authoring progress only through the matching active lifecycle lease', async () => {

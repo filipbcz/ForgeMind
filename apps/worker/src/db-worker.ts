@@ -190,6 +190,10 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     }): Promise<WindowsAuthoringResult | undefined>;
   }).findReusableAuthoringResult(packet, { verifyMaterialized: async (candidate) => {
     try {
+      // Restored task patches may be materialized only in the working tree.
+      // write-tree authenticates the index, so stage the dedicated managed
+      // checkout before comparing it with the native result manifest.
+      await runGitCapture(input.workspacePath, ['add', '-A'], input.signal);
       await verifyWindowsResultTree(input.workspacePath, candidate, input.signal);
       verifiedMaterializedResult = true;
       return true;
@@ -248,7 +252,8 @@ async function implementThroughWindowsLease(windowsWorkers: WindowsWorkerReposit
     const lfsPaths: string[] = [];
     const indexedPaths = await readIndexedPaths(input.workspacePath, input.signal);
     for (const { path } of selectIndexedResultTreeEntries(result.tree, indexedPaths)) {
-      const indexed = await runGitCapture(input.workspacePath, ['show', `:${path}`], input.signal);
+      const indexed = await readPossibleGitLfsPointer(input.workspacePath, path, input.signal);
+      if (indexed === undefined) continue;
       const pointer = indexed.match(/^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid sha256:([a-f0-9]{64})\r?\nsize \d+\r?\n?$/);
       if (pointer && supplied.has(pointer[1]!.toLowerCase())) lfsPaths.push(path);
     }
@@ -387,7 +392,8 @@ async function verifyWindowsResultTree(workspacePath: string, result: WindowsAut
   const supplied = new Set(result.resultBundle.lfsObjects.map(({ oid }) => oid.toLowerCase()));
   const indexedPaths = await readIndexedPaths(workspacePath, signal);
   for (const { path } of selectIndexedResultTreeEntries(result.tree, indexedPaths)) {
-    const indexed = await runGitCapture(workspacePath, ['show', `:${path}`], signal);
+    const indexed = await readPossibleGitLfsPointer(workspacePath, path, signal);
+    if (indexed === undefined) continue;
     const pointer = indexed.match(/^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid sha256:([a-f0-9]{64})\r?\nsize \d+\r?\n?$/);
     if (pointer && !supplied.has(pointer[1]!.toLowerCase())) throw new Error(`Windows result reconciliation failed: missing Git LFS object ${pointer[1]} for ${path}.`);
   }
@@ -462,6 +468,18 @@ async function inspectGitBlob(workspacePath: string, objectId: string, retainCon
 async function readIndexedPaths(workspacePath: string, signal?: AbortSignal): Promise<Set<string>> {
   return new Set((await runGitCapture(workspacePath, ['ls-files', '-z'], signal)).split('\0').filter(Boolean)
     .map((path) => path.replaceAll('\\', '/')));
+}
+
+const MAX_GIT_LFS_POINTER_BYTES = 1024;
+
+/** Avoid materializing ordinary multi-megabyte binary assets merely to learn
+ * that they are not tiny Git LFS pointer files. */
+async function readPossibleGitLfsPointer(workspacePath: string, path: string, signal?: AbortSignal): Promise<string | undefined> {
+  const sizeText = await runGitCapture(workspacePath, ['cat-file', '-s', `:${path}`], signal);
+  const size = Number(sizeText.trim());
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Git reconciliation returned an invalid object size for ${path}.`);
+  if (size > MAX_GIT_LFS_POINTER_BYTES) return undefined;
+  return runGitCapture(workspacePath, ['show', `:${path}`], signal);
 }
 
 /** Result metadata from older Windows runners may contain the deleted spelling
