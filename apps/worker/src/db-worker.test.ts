@@ -3614,18 +3614,23 @@ describe('real-engine authoring packet classification', () => {
       await git.raw(['read-tree', 'HEAD']); // Model a restored but unstaged checkout.
       const { implementThroughWindowsLease } = await import('./db-worker.js');
       type AuthoringRepository = Parameters<typeof implementThroughWindowsLease>[0];
+      const baseCommitSha = (await git.revparse(['HEAD'])).trim();
       const result = {
-        status: 'succeeded', resultTreeSha: legacyTree, tree: [entry], patch,
+        kind: 'authoring-result', protocolVersion: 2, status: 'succeeded', projectId: 'p', taskId: 't',
+        runId: 'old-run', jobId: 'old-job', leaseId: 'old-lease', deviceId: 'device', sessionId: 'session',
+        nonce: 'nonce', inputHash: 'a'.repeat(64), baseCommitSha, resultTreeSha: legacyTree, tree: [entry], patch,
         resultBundle: { version: 1, format: 'git-binary-patch', sizeBytes: Buffer.byteLength(patch),
           sha256: createHash('sha256').update(patch).digest('hex'), lfsObjects: [], outputs: [] },
-        processes: [], contentAssessment: { productionReviewRequired: false }, summary: 'Recovered.'
-      } as NonNullable<Awaited<ReturnType<AuthoringRepository['findReusableAuthoringResult']>>>;
+        completedOperationIds: ['implementation'], checkpointIds: [], artifacts: [], processes: [],
+        contentAssessment: { technicalVerification: 'passed', productionReviewRequired: false, rationale: 'Verified.' },
+        startedAt: '2026-09-01T00:00:00Z', completedAt: '2026-09-01T00:01:00Z', summary: 'Recovered.'
+      } satisfies NonNullable<Awaited<ReturnType<AuthoringRepository['findReusableAuthoringResult']>>>;
       const enqueueAuthoring = vi.fn();
       const unexpectedJob = async () => { throw new Error('Expected to reuse the existing authoring result'); };
       const input = {
         project: { id: 'p', githubOwner: 'owner', githubRepo: 'repo' },
         taskId: 't', taskRunId: 'run', workspacePath: workspace, prompt: 'Author scene', acceptanceCriteria: ['Scene loads'],
-        baseCommitSha: (await git.revparse(['HEAD'])).trim(),
+        baseCommitSha,
         executionIntent: { executor: 'windows', requiredCapabilities: ['windows', 'unreal'],
           artifactKinds: ['repository', 'unreal-assets'], networkAccess: 'none', requiresUnrealAuthoring: true,
           persistentOutputPaths: [], minimumFreeSpaceBytes: 0 }
