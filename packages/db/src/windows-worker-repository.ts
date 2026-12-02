@@ -75,6 +75,7 @@ export interface EnqueueWindowsExecutionInput {
 
 export interface EnqueueWindowsAuthoringInput extends Omit<EnqueueWindowsExecutionInput, 'packet'> {
   packet: WindowsAuthoringPacket;
+  priorPatch?: Buffer;
 }
 
 export function hasSameWindowsAuthoringScope(previous: WindowsAuthoringPacket, request: WindowsAuthoringPacket): boolean {
@@ -230,9 +231,43 @@ export class WindowsWorkerRepository {
     if (input.packet.jobId !== id || input.packet.taskId !== input.taskId || input.packet.projectId !== input.projectId
       || input.packet.runId !== input.runId || !sameCapabilitySet(input.packet.requiredCapabilities, input.requiredCapabilities)
       || !isWindowsAuthoringPacket(input.packet)) throw new Error('Windows authoring enqueue identity is invalid.');
-    await this.prisma.windowsExecutionJob.create({ data: { id, projectId: input.projectId, taskId: input.taskId, runId: input.runId,
-      requiredCapabilities: asJson(input.requiredCapabilities), packet: asJson(input.packet), pendingPhase: input.pendingPhase ?? 'author' } });
+    const data = { id, projectId: input.projectId, taskId: input.taskId, runId: input.runId,
+      requiredCapabilities: asJson(input.requiredCapabilities), packet: asJson(input.packet), pendingPhase: input.pendingPhase ?? 'author' };
+    const ref = input.packet.step.priorPatchRef;
+    const patch = input.priorPatch;
+    if (!ref && !patch) {
+      await this.prisma.windowsExecutionJob.create({ data, select: { id: true } });
+      return id;
+    }
+    if (!ref || !patch || patch.length !== ref.sizeBytes || createHash('sha256').update(patch).digest('hex') !== ref.sha256) {
+      throw new Error('Windows authoring input patch does not match its reference.');
+    }
+    // Publish the job atomically with all input chunks. No claim may observe
+    // an incomplete patch, and neither Prisma request nor response is large.
+    await this.prisma.$transaction(async (tx) => {
+      await tx.windowsExecutionJob.create({ data, select: { id: true } });
+      for (let offset = 0, index = 0; offset < patch.length; offset += WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, index += 1) {
+        await tx.$executeRaw`INSERT INTO "windows_authoring_input_chunks" ("job_id", "chunk_index", "content")
+          VALUES (${id}, ${index}::integer, ${patch.subarray(offset, offset + WINDOWS_AUTHORING_BLOB_CHUNK_BYTES)})`;
+      }
+    }, { timeout: 300_000 });
     return id;
+  }
+
+  async readAuthoringInputChunk(deviceId: string, input: { jobId: string; leaseId: string; sessionId: string;
+    sha256: string; chunkIndex: number }): Promise<Buffer | undefined> {
+    const rows = await this.prisma.$queryRaw<Array<{ content: Uint8Array }>>`
+      SELECT c."content" FROM "windows_authoring_input_chunks" c
+      JOIN "windows_execution_jobs" j ON j."id" = c."job_id"
+      JOIN "windows_execution_leases" l ON l."job_id" = j."id"
+      JOIN "worker_sessions" s ON s."id" = l."session_id" AND s."device_id" = l."device_id"
+      WHERE c."job_id" = ${input.jobId} AND c."chunk_index" = ${input.chunkIndex}::integer
+        AND j."status" IN ('leased','running') AND j."packet" #>> '{step,priorPatchRef,sha256}' = ${input.sha256}
+        AND l."id" = ${input.leaseId} AND l."session_id" = ${input.sessionId} AND l."device_id" = ${deviceId}
+        AND l."status" = 'active' AND l."expires_at" > CURRENT_TIMESTAMP
+        AND s."status" IN ('active','draining') AND s."expires_at" > CURRENT_TIMESTAMP
+    `;
+    return rows[0] ? Buffer.from(rows[0].content) : undefined;
   }
 
   /** Reuses completed native work when only server-side reconciliation or
@@ -248,7 +283,8 @@ export class WindowsWorkerRepository {
     // for an empty patch. Modern results already store their output by hash.
     const jobs = await this.prisma.$queryRaw<Array<{ packet: Prisma.JsonValue; priorPatchSha: string }>>(Prisma.sql`
       SELECT packet #- '{step,priorPatch}' AS packet,
-        encode(sha256(convert_to(COALESCE(packet #>> '{step,priorPatch}', ''), 'UTF8')), 'hex') AS "priorPatchSha"
+        COALESCE(packet #>> '{step,priorPatchRef,sha256}',
+          encode(sha256(convert_to(COALESCE(packet #>> '{step,priorPatch}', ''), 'UTF8')), 'hex')) AS "priorPatchSha"
       FROM "windows_execution_jobs"
       WHERE "project_id" = ${request.projectId}
         AND "task_id" = ${request.taskId}
@@ -257,7 +293,8 @@ export class WindowsWorkerRepository {
       ORDER BY "updated_at" DESC
       LIMIT 10
     `);
-    const currentPatchSha = createHash('sha256').update(request.step.priorPatch ?? '', 'utf8').digest('hex');
+    const currentPatchSha = request.step.priorPatchRef?.sha256
+      ?? createHash('sha256').update(request.step.priorPatch ?? '', 'utf8').digest('hex');
     for (const job of jobs) {
       if (!isWindowsAuthoringPacket(job.packet)) continue;
       const previous = job.packet as WindowsAuthoringPacket & { authoringResult?: import('@forgemind/core').WindowsAuthoringResult };
@@ -452,10 +489,20 @@ export class WindowsWorkerRepository {
   }
 
   async readOperations(projectId?: string, now = new Date()): Promise<WindowsWorkerOperationsReadModel> {
-    const [devices, jobs] = await Promise.all([
-      this.prisma.workerDevice.findMany({ include: { sessions: { include: { leases: { where: { status: 'active' }, include: { job: true }, take: 1 } }, orderBy: { startedAt: 'desc' }, take: 5 } }, orderBy: { displayName: 'asc' } }),
-      this.prisma.windowsExecutionJob.findMany({ where: projectId ? { projectId } : undefined, include: { leases: { where: { status: 'active' }, take: 1 } }, orderBy: { createdAt: 'desc' }, take: 100 })
+    const [devices, jobRows] = await Promise.all([
+      this.prisma.workerDevice.findMany({ include: { sessions: { include: { leases: { where: { status: 'active' }, select: { jobId: true }, take: 1 } }, orderBy: { startedAt: 'desc' }, take: 5 } }, orderBy: { displayName: 'asc' } }),
+      this.prisma.windowsExecutionJob.findMany({ where: projectId ? { projectId } : undefined, omit: { packet: true },
+        include: { leases: { where: { status: 'active' }, take: 1 } }, orderBy: { createdAt: 'desc' }, take: 100 })
     ]);
+    // Phase and lease metadata suffice for nonterminal authoring jobs. Only
+    // evidence-bearing records need their packet, and the original authoring
+    // input never belongs in the operations feed.
+    const packetIds = jobRows.filter((job) => job.pendingPhase !== 'author' || job.status === 'succeeded').map(({ id }) => id);
+    const packetRows = packetIds.length ? await this.prisma.$queryRaw<Array<{ id: string; packet: Prisma.JsonValue }>>`
+      SELECT "id", "packet" - 'step' AS packet FROM "windows_execution_jobs" WHERE "id" IN (${Prisma.join(packetIds)})
+    ` : [];
+    const packets = new Map(packetRows.map(({ id, packet }) => [id, packet]));
+    const jobs = jobRows.map((job) => ({ ...job, packet: packets.get(job.id) ?? { kind: job.pendingPhase === 'author' ? 'authoring' : 'validation' } }));
     const heartbeatCutoff = now.getTime() - WINDOWS_DEVICE_OFFLINE_AFTER_MS;
     const mappedDevices = devices.map((device) => ({ schemaVersion: 1 as const, id: device.id, platform: 'windows' as const, runnerVersion: device.runnerVersion,
       displayName: device.displayName, status: device.status !== 'revoked' && (!device.lastHeartbeatAt || device.lastHeartbeatAt.getTime() < heartbeatCutoff) ? 'offline' as const : device.status,
@@ -550,7 +597,7 @@ export class WindowsWorkerRepository {
       // Serialize only retries from this session; request ids are not global credentials.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${sessionId}:${requestId}`}, 0))`;
       const existing = await this.readClaimByNonce(tx, sessionId, requestId);
-      if (existing !== undefined) return existing ?? undefined;
+      if (existing !== undefined) return existing && (!deviceId || existing.lease.deviceId === deviceId) ? existing : undefined;
 
       // Lock the session/device before looking at jobs so competing claims cannot lock
       // different jobs and then deadlock or serialize-fail on the same device.

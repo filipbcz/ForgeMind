@@ -285,12 +285,13 @@ function isSensitiveEndpoint(request: FastifyRequest): boolean {
   if (path === '/api/auth/google/login') {
     return true;
   }
-  return isProtectedApiMutation(request);
+  return isRunnerBlobChunkEndpoint(request) || isProtectedApiMutation(request);
 }
 
 function isRunnerBlobChunkEndpoint(request: FastifyRequest): boolean {
   const path = request.url.split('?')[0] ?? request.url;
-  return request.method === 'POST' && path === '/api/windows-runner/device/authoring-blob/chunk';
+  return (request.method === 'POST' && path === '/api/windows-runner/device/authoring-blob/chunk')
+    || (request.method === 'GET' && path === '/api/windows-runner/device/authoring-input/chunk');
 }
 
 function consumeRateLimit(

@@ -16,8 +16,9 @@ function device(capabilities: Array<Record<string, unknown>>, probes = capabilit
       expiresAt: new Date(now.getTime() + 60_000), lastHeartbeatAt: now, endedAt: null, authorizedProjectIds: ['fixture-project'], leases: [] }] };
 }
 
-function operationsPrisma(devices: unknown[], jobs: unknown[]) {
-  return { workerDevice: { findMany: vi.fn(async () => devices) }, windowsExecutionJob: { findMany: vi.fn(async () => jobs) } } as any;
+function operationsPrisma(devices: unknown[], jobs: Array<{ id: string; packet: unknown }>) {
+  return { workerDevice: { findMany: vi.fn(async () => devices) }, windowsExecutionJob: { findMany: vi.fn(async () => jobs) },
+    $queryRaw: vi.fn(async () => jobs.map(({ id, packet }) => ({ id, packet }))) } as any;
 }
 
 describe('non-physical Flying authoring qualification fixture', () => {

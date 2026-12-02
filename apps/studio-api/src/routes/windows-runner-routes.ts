@@ -94,6 +94,8 @@ const authoringBlobChunk = authoringBlobIdentity.extend({ sizeBytes: z.number().
   contentBase64: z.string().max(Math.ceil(WINDOWS_AUTHORING_BLOB_CHUNK_BYTES / 3) * 4 + 4).regex(/^[A-Za-z0-9+/]*={0,2}$/) });
 const authoringBlobComplete = authoringBlobIdentity.extend({ sizeBytes: z.number().int().nonnegative(),
   totalChunks: z.number().int().positive().max(65_536) });
+const authoringInputChunk = authoringBlobIdentity.pick({ jobId: true, leaseId: true, sessionId: true, sha256: true })
+  .extend({ chunkIndex: z.coerce.number().int().nonnegative().max(65_535) });
 const chatGPTEnrollmentExchange = z.object({ code: z.string().min(20) });
 const chatGPTEnrollmentComplete = z.object({
   uploadToken: z.string().min(32),
@@ -251,6 +253,13 @@ export function registerWindowsRunnerRoutes(app: FastifyInstance, repository: Fo
   app.post('/api/windows-runner/device/lease', { preHandler: runnerAuth(credentials) }, async (request) => {
     const principal = runnerPrincipal(request); const input = claim.parse(request.body);
     return (await workers.claimCompatible(input.sessionId, input.leaseSeconds, input.requestId, principal.deviceId, input.authoringProtocolVersions)) ?? { job: null, lease: null };
+  });
+  app.get('/api/windows-runner/device/authoring-input/chunk', { preHandler: runnerAuth(credentials) }, async (request, reply) => {
+    const principal = runnerPrincipal(request);
+    const input = authoringInputChunk.parse(request.query);
+    const content = await workers.readAuthoringInputChunk(principal.deviceId, input);
+    if (!content) return reply.code(404).send({ error: 'Authoring input chunk is unavailable for this lease.' });
+    return reply.header('Cache-Control', 'no-store').type('application/octet-stream').send(content);
   });
   app.post('/api/windows-runner/device/authoring-blob/chunk', { preHandler: runnerAuth(credentials), bodyLimit: Math.ceil(WINDOWS_AUTHORING_BLOB_CHUNK_BYTES / 3) * 4 + 16_384 }, async (request, reply) => {
     const principal = runnerPrincipal(request); const parsed = authoringBlobChunk.safeParse(request.body);

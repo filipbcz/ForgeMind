@@ -143,7 +143,11 @@ describe('Windows worker shared contracts', () => {
     expect(isWindowsAuthoringPacket({ ...authoring, modelRoute: { model: 'gpt-6-luna', reasoningEffort: 'medium' } })).toBe(true);
     expect(isWindowsAuthoringPacket({ ...authoring, modelRoute: { model: 'gpt-6-luna', reasoningEffort: 'extreme' } })).toBe(false);
     expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 2 })).toBe(true);
-    expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 3 })).toBe(false);
+    const priorPatchRef = { sha256: hash, sizeBytes: 128 };
+    expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 3, step: { ...authoring.step, priorPatchRef } })).toBe(true);
+    expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 2, step: { ...authoring.step, priorPatchRef } })).toBe(false);
+    expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 3, step: { ...authoring.step, priorPatch: 'inline' } })).toBe(false);
+    expect(isWindowsAuthoringPacket({ ...authoring, protocolVersion: 4 })).toBe(false);
     expect(isWindowsAuthoringPacket({ ...authoring, baseCommitSha: 'main' })).toBe(false);
     expect(isWindowsAuthoringPacket({ ...authoring, authority: { ...authoring.authority, database: 'direct' } })).toBe(false);
     const result = { kind: 'authoring-result', protocolVersion: 1, projectId: 'p', taskId: 't', runId: 'r', jobId: 'j', leaseId: 'l',

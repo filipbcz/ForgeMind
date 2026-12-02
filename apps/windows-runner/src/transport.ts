@@ -1,4 +1,5 @@
-import { redactSecrets, WINDOWS_AUTHORING_PROTOCOL_VERSIONS, type WindowsAuthoringProgress, type WindowsEvidenceUpload, type WindowsExecutionJob, type WindowsExecutionLease, type WindowsJobResult, type WorkerCapability, type WorkerProbeEvidence } from '@forgemind/core';
+import { createHash } from 'node:crypto';
+import { redactSecrets, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, WINDOWS_AUTHORING_PROTOCOL_VERSIONS, type WindowsAuthoringPacket, type WindowsAuthoringProgress, type WindowsEvidenceUpload, type WindowsExecutionJob, type WindowsExecutionLease, type WindowsJobResult, type WorkerCapability, type WorkerProbeEvidence } from '@forgemind/core';
 import type { RunnerCredential } from './credential-store.js';
 
 export interface RunnerControlState { deviceStatus: string; sessionStatus: string; leaseStatus?: string; jobStatus?: string }
@@ -50,6 +51,48 @@ export class WindowsRunnerTransport {
   }
   startSession(auth: RunnerCredential, projectIds: string[]) { return this.call<{ sessionId: string }>('/api/windows-runner/device/session', auth, { projectIds }); }
   claim(auth: RunnerCredential, sessionId: string, requestId: string) { return this.call<LeaseClaim>('/api/windows-runner/device/lease', auth, { sessionId, requestId, leaseSeconds: WINDOWS_RUNNER_LEASE_SECONDS, authoringProtocolVersions: [...WINDOWS_AUTHORING_PROTOCOL_VERSIONS] }); }
+  async downloadAuthoringInput(auth: RunnerCredential, packet: WindowsAuthoringPacket, sessionId: string,
+    signal?: AbortSignal, report?: (message: string) => void): Promise<Buffer> {
+    const ref = packet.step.priorPatchRef;
+    if (!ref) throw new Error('Authoring packet did not include a patch reference.');
+    const patch = Buffer.alloc(ref.sizeBytes);
+    const hash = createHash('sha256');
+    const chunks = Math.ceil(ref.sizeBytes / WINDOWS_AUTHORING_BLOB_CHUNK_BYTES);
+    for (let index = 0, offset = 0; index < chunks; index += 1) {
+      const expected = Math.min(WINDOWS_AUTHORING_BLOB_CHUNK_BYTES, ref.sizeBytes - offset);
+      const query = new URLSearchParams({ jobId: packet.jobId, leaseId: packet.leaseId, sessionId, sha256: ref.sha256, chunkIndex: String(index) });
+      const chunk = await this.readAuthoringInputChunk(auth, query, expected, signal);
+      chunk.copy(patch, offset);
+      hash.update(chunk);
+      offset += chunk.length;
+      if ((index + 1) % 8 === 0 || index + 1 === chunks) report?.(`Downloaded checkpoint patch chunk ${index + 1}/${chunks}.`);
+    }
+    if (hash.digest('hex') !== ref.sha256.toLowerCase()) throw new Error('Checkpoint patch failed SHA-256 verification.');
+    return patch;
+  }
+
+  private async readAuthoringInputChunk(auth: RunnerCredential, query: URLSearchParams, expected: number, signal?: AbortSignal): Promise<Buffer> {
+    for (let attempt = 1; ; attempt += 1) {
+      signal?.throwIfAborted();
+      const timeout = AbortSignal.timeout(90_000);
+      try {
+        const response = await this.request(new URL(`/api/windows-runner/device/authoring-input/chunk?${query}`, this.baseUrl), {
+          headers: { authorization: `Bearer ${auth.credential}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+        });
+        if (response.ok && response.headers.get('content-length') === String(expected)) {
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (bytes.length === expected) return bytes;
+          throw new Error('Checkpoint chunk size does not match the manifest.');
+        }
+        await response.body?.cancel();
+        if (response.ok) throw new Error('Invalid Content-Length for checkpoint chunk.');
+        if (response.status < 500 && response.status !== 429) throw new Error(`Checkpoint chunk download rejected (HTTP ${response.status}).`);
+        throw new Error(`Checkpoint chunk download failed (HTTP ${response.status}).`);
+      } catch (error) {
+        if (signal?.aborted || attempt >= 3 || (error instanceof Error && /rejected|size|Content-Length/.test(error.message))) throw error;
+      }
+    }
+  }
   heartbeat(auth: RunnerCredential, sessionId: string, leaseId?: string) { return this.call('/api/windows-runner/device/heartbeat', auth, { sessionId, leaseId, leaseSeconds: WINDOWS_RUNNER_LEASE_SECONDS }); }
   control(auth: RunnerCredential, sessionId: string, leaseId?: string) {
     const query = new URLSearchParams({ sessionId }); if (leaseId) query.set('leaseId', leaseId);

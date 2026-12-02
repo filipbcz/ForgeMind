@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { canonicalizeWorkerProbeEvidence } from '@forgemind/core';
+import { canonicalizeWorkerProbeEvidence, WINDOWS_AUTHORING_BLOB_CHUNK_BYTES } from '@forgemind/core';
 import { WindowsWorkerRepository } from './windows-worker-repository.js';
 
 const databaseUrl = process.env.MIGRATION_DATABASE_URL ?? process.env.DATABASE_URL
@@ -47,7 +48,7 @@ describeDatabase('WindowsWorkerRepository PostgreSQL concurrency', () => {
     admin = new Client({ connectionString: databaseUrl! });
     await admin!.connect();
     await admin!.query(`CREATE SCHEMA ${quoteIdentifier(integrationSchema)}`);
-    const migrationsDirectory = path.resolve(process.cwd(), 'prisma/migrations');
+    const migrationsDirectory = fileURLToPath(new URL('../prisma/migrations', import.meta.url));
     const migrations = readdirSync(migrationsDirectory, { withFileTypes: true })
       .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
     await admin!.query(`SET search_path TO ${quoteIdentifier(integrationSchema)}, public`);
@@ -100,14 +101,16 @@ describeDatabase('WindowsWorkerRepository PostgreSQL concurrency', () => {
   });
 
   it('leases authoring work throughout a live session after its registration probe ages past five minutes', async () => {
+    const priorPatch = Buffer.alloc(WINDOWS_AUTHORING_BLOB_CHUNK_BYTES + 31, 0x7f);
+    const priorPatchRef = { sizeBytes: priorPatch.length, sha256: createHash('sha256').update(priorPatch).digest('hex') };
     const authoring = {
       task: 'lease_test_authoring_task', run: 'lease_test_authoring_run', job: 'lease_test_authoring_job'
     };
     const packet = {
-      kind: 'authoring' as const, protocolVersion: 1 as const, projectId: ids.project, taskId: authoring.task,
+      kind: 'authoring' as const, protocolVersion: 3 as const, projectId: ids.project, taskId: authoring.task,
       runId: authoring.run, jobId: authoring.job, leaseId: 'pending', repository: 'owner/repo',
       sourceUrl: 'https://github.com/owner/repo.git', baseCommitSha: digest, workspaceRoot: 'runner-managed',
-      artifactRoot: 'runner-managed', step: { prompt: 'Author the scene.', acceptanceCriteria: ['The scene is saved.'] },
+      artifactRoot: 'runner-managed', step: { prompt: 'Author the scene.', acceptanceCriteria: ['The scene is saved.'], priorPatchRef },
       operations: [{ id: 'implementation', kind: 'tool' as const, tool: 'ai-implementation', arguments: {}, rationale: 'Author the scene.' }],
       requiredCapabilities: ['windows'], managedRoots: ['.'], checkpoints: [], artifactExpectations: [],
       contentPolicy: { requiresUnrealAssets: false, prohibitedDatasetExtensions: [], maxUnclassifiedFileBytes: 1024 },
@@ -118,17 +121,25 @@ describeDatabase('WindowsWorkerRepository PostgreSQL concurrency', () => {
       title: 'Authoring lease test', prompt: 'Author the scene.', status: 'running_ai' } });
     await first.taskRun.create({ data: { id: authoring.run, taskId: authoring.task, provider: 'codex', model: 'test', status: 'running' } });
     await new WindowsWorkerRepository(first).enqueueAuthoring({ id: authoring.job, projectId: ids.project,
-      taskId: authoring.task, runId: authoring.run, requiredCapabilities: ['windows'], packet });
+      taskId: authoring.task, runId: authoring.run, requiredCapabilities: ['windows'], packet, priorPatch });
     await first.windowsExecutionLease.deleteMany({ where: { jobId: ids.job } });
     await first.workerDevice.update({ where: { id: ids.device }, data: { status: 'idle' } });
     const staleEvidence = windowsProbeEvidence(new Date(Date.now() - 10 * 60_000).toISOString());
     await first.$executeRaw`UPDATE "worker_devices" SET "probe_evidence" = ${JSON.stringify(staleEvidence)}::jsonb WHERE "id" = ${ids.device}`;
 
     try {
-      const claim = await new WindowsWorkerRepository(first).claimCompatible(
-        ids.session, 60, 'lease_test_authoring_request', undefined, [1]
+      const repository = new WindowsWorkerRepository(first);
+      const claim = await repository.claimCompatible(
+        ids.session, 60, 'lease_test_authoring_request', undefined, [1, 2, 3]
       );
       expect(claim?.job.id).toBe(authoring.job);
+      expect(claim?.job.packet).toMatchObject({ protocolVersion: 3, step: { priorPatchRef } });
+      expect(JSON.stringify(claim).length).toBeLessThan(4000);
+      const identity = { jobId: authoring.job, leaseId: claim!.lease.id, sessionId: ids.session, sha256: priorPatchRef.sha256 };
+      await expect(repository.readAuthoringInputChunk('another-device', { ...identity, chunkIndex: 0 })).resolves.toBeUndefined();
+      await expect(repository.readAuthoringInputChunk(ids.device, { ...identity, sha256: digest, chunkIndex: 0 })).resolves.toBeUndefined();
+      const chunks = await Promise.all([0, 1].map((chunkIndex) => repository.readAuthoringInputChunk(ids.device, { ...identity, chunkIndex })));
+      expect(Buffer.concat(chunks as Buffer[]).equals(priorPatch)).toBe(true);
     } finally {
       await first.windowsExecutionJob.delete({ where: { id: authoring.job } });
       await first.taskRun.delete({ where: { id: authoring.run } });
@@ -136,7 +147,7 @@ describeDatabase('WindowsWorkerRepository PostgreSQL concurrency', () => {
       const freshEvidence = windowsProbeEvidence(new Date().toISOString());
       await first.$executeRaw`UPDATE "worker_devices" SET "status" = 'idle', "probe_evidence" = ${JSON.stringify(freshEvidence)}::jsonb WHERE "id" = ${ids.device}`;
     }
-  });
+  }, 30_000);
 
   it('keeps heartbeat and timeout recovery outcomes internally consistent under a race', async () => {
     await first.windowsExecutionLease.deleteMany({ where: { jobId: ids.job } });

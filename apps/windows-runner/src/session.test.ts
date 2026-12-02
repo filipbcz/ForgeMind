@@ -47,6 +47,29 @@ describe('Windows runner manual session', () => {
     expect(() => new WindowsRunnerTransport('http://forgemind.test')).toThrow(/HTTPS/);
   });
 
+  it('reports a lost claim response and retries with the same nonce', async () => {
+    let controls = 0;
+    const nonces: string[] = [];
+    const request = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/lease')) {
+        nonces.push(JSON.parse(String(init?.body)).requestId);
+        if (nonces.length === 1) throw new Error('test response lost');
+        return Response.json({ job: { id: 'job' }, lease: { id: 'lease' } });
+      }
+      if (path.endsWith('/session')) return Response.json({ sessionId: 'session' });
+      if (path.endsWith('/control')) return Response.json({ sessionStatus: controls++ >= 2 ? 'closed' : 'active' });
+      return Response.json({ accepted: true });
+    });
+    const onStatus = vi.fn();
+    const onClaim = vi.fn(async () => undefined);
+    await runManualSession(new WindowsRunnerTransport('https://forgemind.test', request as typeof fetch),
+      { deviceId: 'device', credential: 'secret' }, { projectIds: ['project'], pollIntervalMs: 1, onClaim, onStatus });
+    expect(nonces).toEqual([nonces[0], nonces[0]]);
+    expect(onStatus).toHaveBeenCalledWith(expect.stringContaining('test response lost'));
+    expect(onClaim).toHaveBeenCalledOnce();
+  });
+
   it('polls control while a claim runs and aborts it when remote stop is requested', async () => {
     let controls = 0;
     const request = vi.fn(async (input: URL | RequestInfo) => {

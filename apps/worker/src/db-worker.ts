@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { activeProjectContractRequirements, createBlockedRunState, createFailedRunState, legacyTaskExecutionIntent, WINDOWS_EVIDENCE_MAX_ARTIFACT_BYTES, WINDOWS_EVIDENCE_MAX_LOG_BYTES, type RealEngineEvidenceIntent, type TaskExecutionIntent, type TaskModelSelection, type WindowsAuthoringPacket, type WindowsAuthoringResult } from '@forgemind/core';
+import { activeProjectContractRequirements, createBlockedRunState, createFailedRunState, legacyTaskExecutionIntent, WINDOWS_AUTHORING_INPUT_MAX_BYTES, WINDOWS_AUTHORING_PROTOCOL_VERSION, WINDOWS_EVIDENCE_MAX_ARTIFACT_BYTES, WINDOWS_EVIDENCE_MAX_LOG_BYTES, type RealEngineEvidenceIntent, type TaskExecutionIntent, type TaskModelSelection, type WindowsAuthoringPacket, type WindowsAuthoringResult } from '@forgemind/core';
 import { advanceRoadmapAfterTaskCompletion, createRepository, getPrismaClient, startNextRoadmapStep, WindowsWorkerRepository, type AIProviderConnectionSecret, type ForgeMindRepository } from '@forgemind/db';
 import { GitHubAppAdapter, createGitHubAdapterFromEnv } from '@forgemind/github';
 import { buildProjectExtensionProposalPrompt, createProvider, formatProjectExtensionProposal, normalizeProviderError, resolveModelRoute, type AIProvider, type CapabilityAuditInput, type ImplementResult, type ModelRoutingState, type ProviderSessionContext, type ProviderUsageMeasurement, type ReleaseAuditInput, type ValidationCheck } from '@forgemind/providers';
@@ -163,14 +163,18 @@ export async function implementThroughWindowsLease(windowsWorkers: WindowsAuthor
     ...input.executionIntent.requiredCapabilities
   ]));
   const priorPatch = await readGitPatch(input.workspacePath, input.signal);
+  const priorPatchRef = priorPatch.length > 0
+    ? { sizeBytes: priorPatch.length, sha256: createHash('sha256').update(priorPatch).digest('hex') }
+    : undefined;
   const realEngineEvidence = classifyAuthoringEvidence(input.prompt, input.acceptanceCriteria, input.baseCommitSha,
     requiredCapabilities, input.executionIntent.requiresUnrealAuthoring);
   const packet: WindowsAuthoringPacket = {
-    kind: 'authoring', protocolVersion: 2, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId,
+    kind: 'authoring', protocolVersion: WINDOWS_AUTHORING_PROTOCOL_VERSION, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId,
     jobId, leaseId: 'pending', repository: `${input.project.githubOwner}/${input.project.githubRepo}`,
     sourceUrl: `https://github.com/${input.project.githubOwner}/${input.project.githubRepo}.git`, baseCommitSha: input.baseCommitSha,
     workspaceRoot: 'runner-managed', artifactRoot: 'runner-managed', step: { prompt: input.prompt, acceptanceCriteria: input.acceptanceCriteria,
-      previousValidationError: input.previousValidationError, previousReviewBlockers: input.previousReviewBlockers, priorPatch },
+      previousValidationError: input.previousValidationError, previousReviewBlockers: input.previousReviewBlockers,
+      ...(priorPatchRef ? { priorPatchRef } : {}) },
     operations: [{ id: 'implementation', kind: 'tool', tool: 'ai-implementation', arguments: { acceptanceCriteria: input.acceptanceCriteria }, rationale: 'Implement the current task step in the exact native checkout.' }],
     executionIntent: input.executionIntent,
     requiredCapabilities, managedRoots: ['.'], checkpoints: [],
@@ -182,7 +186,9 @@ export async function implementThroughWindowsLease(windowsWorkers: WindowsAuthor
     ...(input.modelRoute ? { modelRoute: input.modelRoute } : {}),
     nonce: 'pending', inputHash: createWindowsAuthoringInputHash({ taskId: input.taskId, baseCommitSha: input.baseCommitSha,
       prompt: input.prompt, acceptanceCriteria: input.acceptanceCriteria, previousValidationError: input.previousValidationError,
-      previousReviewBlockers: input.previousReviewBlockers, priorPatch, requiresUnrealAssets: input.executionIntent.requiresUnrealAuthoring,
+      previousReviewBlockers: input.previousReviewBlockers,
+      priorPatchRef,
+      requiresUnrealAssets: input.executionIntent.requiresUnrealAuthoring,
       executionIntent: input.executionIntent, modelRoute: input.modelRoute }),
     ...(realEngineEvidence ? { realEngineEvidence } : {}),
     authority: { database: 'none', productionHosts: 'none', globalGitHubCredentials: 'none' }
@@ -204,7 +210,8 @@ export async function implementThroughWindowsLease(windowsWorkers: WindowsAuthor
     return true;
   } });
   if (!reusableResult) {
-    await windowsWorkers.enqueueAuthoring({ id: jobId, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId, requiredCapabilities, packet });
+    await windowsWorkers.enqueueAuthoring({ id: jobId, projectId: input.project.id, taskId: input.taskId, runId: input.taskRunId, requiredCapabilities, packet,
+      ...(priorPatch.length > 0 ? { priorPatch } : {}) });
   }
   const result = reusableResult ?? await windowsWorkers.waitForAuthoringResult(jobId, input.signal);
   if (result.status !== 'succeeded') throw new WindowsAuthoringExecutionError(
@@ -212,8 +219,8 @@ export async function implementThroughWindowsLease(windowsWorkers: WindowsAuthor
     result.failure?.retryable ?? false,
     result.failure?.kind ?? 'unknown'
   );
-  const priorPatchSize = Buffer.byteLength(priorPatch, 'utf8');
-  const priorPatchHash = createHash('sha256').update(priorPatch, 'utf8').digest('hex');
+  const priorPatchSize = priorPatch.length;
+  const priorPatchHash = packet.step.priorPatchRef?.sha256 ?? createHash('sha256').update('').digest('hex');
   const materializedReusablePatch = reusableResult !== undefined
     && (verifiedMaterializedResult || isMaterializedReusablePatch(priorPatchSize, priorPatchHash, result.resultBundle));
   const patchBytes = materializedReusablePatch ? undefined : await readVerifiedWindowsPatch(windowsWorkers, result);
@@ -272,7 +279,8 @@ export function isMaterializedReusablePatch(sizeBytes: number, sha256: string | 
 
 export function createWindowsAuthoringInputHash(input: {
   taskId: string; baseCommitSha: string; prompt: string; acceptanceCriteria: string[];
-  previousValidationError?: string; previousReviewBlockers?: string[]; priorPatch: string; requiresUnrealAssets: boolean;
+  previousValidationError?: string; previousReviewBlockers?: string[]; priorPatch?: string;
+  priorPatchRef?: WindowsAuthoringPacket['step']['priorPatchRef']; requiresUnrealAssets: boolean;
   executionIntent?: TaskExecutionIntent;
   modelRoute?: TaskModelSelection;
 }): string {
@@ -516,8 +524,9 @@ async function runGitCapture(workspacePath: string, args: string[], signal?: Abo
   });
 }
 
-export async function replaceGitPatch(workspacePath: string, previousPatch: string, patch: string | Buffer, signal?: AbortSignal): Promise<void> {
-  if (previousPatch.trim()) {
+export async function replaceGitPatch(workspacePath: string, previousPatch: string | Buffer, patch: string | Buffer, signal?: AbortSignal): Promise<void> {
+  const hasPreviousPatch = typeof previousPatch === 'string' ? Boolean(previousPatch.trim()) : previousPatch.length > 0;
+  if (hasPreviousPatch) {
     // Both patches are complete, base-relative representations of the managed
     // checkout. Restore tracked paths to that base first so replacement works
     // whether the previous result was staged, unstaged, or LFS-hydrated.
@@ -526,7 +535,7 @@ export async function replaceGitPatch(workspacePath: string, previousPatch: stri
   try {
     if (typeof patch === 'string' ? patch.trim() : patch.length > 0) await runGitApply(workspacePath, patch, false, signal);
   } catch (error) {
-    if (previousPatch.trim()) await runGitApply(workspacePath, previousPatch, false, signal);
+    if (hasPreviousPatch) await runGitApply(workspacePath, previousPatch, false, signal);
     throw error;
   }
 }
@@ -542,12 +551,24 @@ async function runGitApply(workspacePath: string, patch: string | Buffer, revers
   });
 }
 
-async function readGitPatch(workspacePath: string, signal?: AbortSignal): Promise<string> {
-  return await new Promise<string>((resolve, reject) => {
+async function readGitPatch(workspacePath: string, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted();
+  return await new Promise<Buffer>((resolve, reject) => {
     const child = spawn('git', ['diff', '--binary', '--no-ext-diff', 'HEAD'], { cwd: workspacePath, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = ''; let stderr = ''; child.stdout.on('data', (chunk) => { stdout += String(chunk); }); child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const chunks: Buffer[] = []; let stderr = ''; let size = 0;
+    child.stdout.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > WINDOWS_AUTHORING_INPUT_MAX_BYTES) child.kill('SIGTERM');
+      else chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     const abort = () => child.kill('SIGTERM'); signal?.addEventListener('abort', abort, { once: true }); child.once('error', reject);
-    child.once('close', (code) => { signal?.removeEventListener('abort', abort); code === 0 ? resolve(stdout) : reject(new Error(`Could not read current Windows patch: ${stderr}`)); });
+    child.once('close', (code) => {
+      signal?.removeEventListener('abort', abort);
+      if (size > WINDOWS_AUTHORING_INPUT_MAX_BYTES) reject(new Error('Windows checkpoint patch exceeds the supported transport size.'));
+      else if (code === 0) resolve(Buffer.concat(chunks, size));
+      else reject(new Error(`Could not read current Windows patch: ${stderr}`));
+    });
   });
 }
 

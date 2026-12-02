@@ -432,9 +432,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const adapterPolicy = readLocalAdapterPolicy();
     const controller = new AbortController(); process.once('SIGINT', () => controller.abort());
     await runManualSession(transport, auth, { projectIds: parsed.projectIds, signal: controller.signal,
+      onStatus: (message) => stdout.write(`[session] ${redactSecrets(message)}\n`),
       onClaim: async (claim, context) => {
         if (!claim.job || !claim.lease) return;
         if (isWindowsAuthoringPacket(claim.job.packet)) {
+          const packet = claim.job.packet;
           stdout.write(`Running native Windows implementation ${claim.job.packet.jobId}.\n`);
           const authoringProvider = codexRuntime.providerForRoute(claim.job.packet.modelRoute);
           if (claim.job.packet.modelRoute) {
@@ -446,11 +448,13 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
               stdout.write(`[authoring] phase=${progress.phase} checkpoint=${progress.checkpoint.resultTreeSha.slice(0, 12)} log=${progress.log.sizeBytes} bytes\n`);
             }
           );
-          const executed = await executeWindowsAuthoring(claim.job.packet, { deviceId: auth.deviceId, sessionId: context.sessionId,
+          const executed = await executeWindowsAuthoring(packet, { deviceId: auth.deviceId, sessionId: context.sessionId,
             workspaceRoot: managedRoots.work, artifactRoot: managedRoots.diagnostics, signal: context.signal,
             managedRoots, observedCapabilities: probes.capabilities,
             onProgress: (progress) => progressPublisher.publish(progress),
             onStatus: (message) => stdout.write(`[authoring] ${message}\n`),
+            downloadPriorPatch: () => transport.downloadAuthoringInput(auth, packet, context.sessionId, context.signal,
+              (message) => stdout.write(`[authoring] ${message}\n`)),
             provider: new LifecycleNativeImplementationProvider(authoringProvider) });
           await progressPublisher.flush();
           const submitted = await submitAuthoringResultDurably(transport, auth, executed.result, context.signal,

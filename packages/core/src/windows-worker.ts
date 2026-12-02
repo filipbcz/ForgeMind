@@ -6,8 +6,9 @@ export const WINDOWS_WORKER_SCHEMA_VERSION = 1 as const;
 export type WindowsWorkerSchemaVersion = typeof WINDOWS_WORKER_SCHEMA_VERSION;
 export const WINDOWS_EXECUTION_PACKET_VERSION = 2 as const;
 export type WindowsExecutionPacketVersion = typeof WINDOWS_EXECUTION_PACKET_VERSION;
-export const WINDOWS_AUTHORING_PROTOCOL_VERSION = 2 as const;
-export const WINDOWS_AUTHORING_PROTOCOL_VERSIONS = [1, WINDOWS_AUTHORING_PROTOCOL_VERSION] as const;
+export const WINDOWS_AUTHORING_PROTOCOL_VERSION = 3 as const;
+export const WINDOWS_AUTHORING_PROTOCOL_VERSIONS = [1, 2, WINDOWS_AUTHORING_PROTOCOL_VERSION] as const;
+export const WINDOWS_AUTHORING_INPUT_MAX_BYTES = 512 * 1024 * 1024;
 export type WindowsAuthoringProtocolVersion = (typeof WINDOWS_AUTHORING_PROTOCOL_VERSIONS)[number];
 
 export interface WorkerCapability {
@@ -264,6 +265,7 @@ export interface WindowsAuthoringPacket {
   /** The complete, current implementation step. No roadmap or prior task context is
    * available to the native implementation provider. */
   step: { prompt: string; acceptanceCriteria: string[]; previousValidationError?: string; previousReviewBlockers?: string[]; priorPatch?: string;
+    priorPatchRef?: { sha256: string; sizeBytes: number };
     previousFailures?: Array<{ checkId: string; command: string; shell: 'powershell' | 'cmd' | 'system'; exitCode?: number; stdout: string; stderr: string }> };
   operations: AuthoringOperationIntent[];
   requiredCapabilities: string[];
@@ -674,6 +676,11 @@ export function isWindowsAuthoringPacket(value: unknown): value is WindowsAuthor
     || (value.step.previousValidationError !== undefined && typeof value.step.previousValidationError !== 'string')
     || (value.step.previousReviewBlockers !== undefined && (!Array.isArray(value.step.previousReviewBlockers) || !value.step.previousReviewBlockers.every(isNonEmpty)))
     || (value.step.priorPatch !== undefined && typeof value.step.priorPatch !== 'string')
+    || (value.protocolVersion === 3 && value.step.priorPatch !== undefined)
+    || (value.step.priorPatchRef !== undefined && (value.protocolVersion !== 3 || !isRecord(value.step.priorPatchRef)
+      || !isSha256(value.step.priorPatchRef.sha256) || !Number.isSafeInteger(value.step.priorPatchRef.sizeBytes)
+      || (value.step.priorPatchRef.sizeBytes as number) <= 0
+      || (value.step.priorPatchRef.sizeBytes as number) > WINDOWS_AUTHORING_INPUT_MAX_BYTES))
     || !Array.isArray(value.operations) || value.operations.length === 0 || !value.operations.every(isAuthoringIntent)
     || (value.realEngineEvidence !== undefined && !isEvidenceIntent(value.realEngineEvidence))) return false;
   const operationIds = (value.operations as AuthoringOperationIntent[]).map(({ id }) => id);

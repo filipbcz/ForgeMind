@@ -599,10 +599,22 @@ model WindowsExecutionJob {
   leases  WindowsExecutionLease[]
   authoringBlobs WindowsAuthoringBlob[]
   authoringBlobChunks WindowsAuthoringBlobChunk[]
+  authoringInputChunks WindowsAuthoringInputChunk[]
 
   @@index([status, createdAt])
   @@index([taskId, status])
   @@map("windows_execution_jobs")
+}
+
+model WindowsAuthoringInputChunk {
+  jobId      String @map("job_id")
+  chunkIndex Int    @map("chunk_index")
+  content    Bytes
+
+  job WindowsExecutionJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@id([jobId, chunkIndex])
+  @@map("windows_authoring_input_chunks")
 }
 
 model WindowsAuthoringBlob {

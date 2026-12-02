@@ -120,7 +120,7 @@ describe('WindowsWorkerRepository capability leases', () => {
     const create = vi.fn(async () => undefined); const prisma: any = { windowsExecutionJob: { create } };
     await expect(new WindowsWorkerRepository(prisma).enqueueAuthoring({ id: 'job_1', projectId: 'project_1', taskId: 'task_1', runId: 'run_1',
       requiredCapabilities: ['windows-authoring'], packet: packet as any })).resolves.toBe('job_1');
-    expect(create).toHaveBeenCalledWith({ data: expect.objectContaining({ packet, requiredCapabilities: ['windows-authoring'] }) });
+    expect(create).toHaveBeenCalledWith({ data: expect.objectContaining({ packet, requiredCapabilities: ['windows-authoring'] }), select: { id: true } });
     await expect(new WindowsWorkerRepository(prisma).enqueueAuthoring({ id: 'other', projectId: 'project_1', taskId: 'task_1', runId: 'run_1',
       requiredCapabilities: ['windows-authoring'], packet: packet as any })).rejects.toThrow('identity');
   });
@@ -164,7 +164,8 @@ describe('WindowsWorkerRepository capability leases', () => {
     const fixture = device('fixture', 'idle', '2026-09-01T11:59:50.000Z', 'active'); fixture.probeEvidence[0]!.provenance = 'fixture';
     const devices = [device('eligible', 'idle', '2026-09-01T11:59:50.000Z', 'active'), fixture, device('stale', 'idle', '2026-09-01T11:00:00.000Z', 'active'),
       device('closed', 'idle', '2026-09-01T11:59:50.000Z', 'closed'), device('revoked', 'revoked', '2026-09-01T11:59:50.000Z', 'active')];
-    const prisma: any = { workerDevice: { findMany: vi.fn(async () => devices) }, windowsExecutionJob: { findMany: vi.fn(async () => [{
+    const prisma: any = { $queryRaw: vi.fn(async () => [{ id: 'job_1', packet: queuedPacket }]),
+      workerDevice: { findMany: vi.fn(async () => devices) }, windowsExecutionJob: { findMany: vi.fn(async () => [{
       id: 'job_1', taskId: 'task_1', status: 'queued', waitReason: 'unavailable_capability', pendingPhase: 'validate', requiredCapabilities: ['windows'], packet: queuedPacket
     }]) } };
     const readModel = await new WindowsWorkerRepository(prisma).readOperations(undefined, now);

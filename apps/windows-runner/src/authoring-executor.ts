@@ -161,6 +161,7 @@ export async function executeWindowsAuthoring(packet: WindowsAuthoringPacket, co
   observedCapabilities?: import('@forgemind/core').WorkerCapability[];
   onProgress?: (progress: import('@forgemind/core').WindowsAuthoringProgress) => Promise<void>;
   onStatus?: (message: string) => void;
+  downloadPriorPatch?: () => Promise<Buffer>;
 }): Promise<{ result: WindowsAuthoringResult; workspacePath: string }> {
   if (process.platform !== 'win32') throw new Error('Windows authoring can run only on Windows.');
   const evidenceDirectory = managedChild(context.artifactRoot, packet.taskId);
@@ -193,27 +194,37 @@ export async function executeWindowsAuthoring(packet: WindowsAuthoringPacket, co
   const checkpointPath = resolve(evidenceDirectory, 'authoring-checkpoint.json');
   const checkout = await prepareCheckout(packet, context.workspaceRoot, checkpointPath, outputDirectory, selectedUnrealIdentity, context.signal);
   const workspacePath = checkout.path;
-  if (!checkout.resumed && packet.step.priorPatch?.trim()) {
+  let downloadedCheckpoint: { tree: string; unrealPackages: number } | undefined;
+  if (!checkout.resumed && packet.step.priorPatchRef) {
+    if (!context.downloadPriorPatch) throw new Error('Runner cannot download the checkpoint patch.');
+    context.onStatus?.(`Restoring saved server checkpoint patch ${packet.step.priorPatchRef.sha256.slice(0, 12)} (${packet.step.priorPatchRef.sizeBytes} bytes).`);
+    await materializePriorPatch(workspacePath, await context.downloadPriorPatch(), context.signal);
+    const tree = await gitTree(workspacePath, context.signal);
+    const unrealPackages = (await indexedChangedPaths(workspacePath, context.signal)).filter((path) => /\.(?:uasset|umap)$/i.test(path)).length;
+    downloadedCheckpoint = { tree, unrealPackages };
+  } else if (!checkout.resumed && packet.step.priorPatch?.trim()) {
     await materializePriorPatch(workspacePath, packet.step.priorPatch, context.signal);
   }
   const processes = restoreCheckpointAuthoringProvenance(checkout.checkpoint, packet.leaseId, context.sessionId);
   const reusableResult = await readReusableCompletedResult(evidenceDirectory, packet, context, workspacePath, projectDataDirectory);
   if (reusableResult) return { workspacePath, result: reusableResult };
   const resumedUnrealPackages = checkout.checkpoint?.tree.filter((entry) => /\.(?:uasset|umap)$/i.test(entry.path)) ?? [];
-  context.onStatus?.(checkout.resumed && checkout.checkpoint
+  const restoredMessage = checkout.resumed && checkout.checkpoint
     ? `Recovered workspace checkpoint ${checkout.checkpoint.resultTreeSha.slice(0, 12)} with ${resumedUnrealPackages.length} Unreal package(s).`
-    : 'No compatible authored workspace checkpoint was recovered; starting from the canonical checkout.');
+    : downloadedCheckpoint
+      ? `Recovered server checkpoint ${downloadedCheckpoint.tree.slice(0, 12)} with ${downloadedCheckpoint.unrealPackages} Unreal package(s).`
+      : undefined;
+  context.onStatus?.(restoredMessage ?? 'No compatible authored workspace checkpoint was recovered; starting from the canonical checkout.');
   let latestCheckpoint: AuthoringDiskCheckpoint | undefined = checkout.checkpoint;
-  let liveActivity = checkout.resumed && checkout.checkpoint
-    ? `Recovered durable checkpoint ${checkout.checkpoint.resultTreeSha.slice(0, 12)} with ${resumedUnrealPackages.length} Unreal package(s) (${resumedUnrealPackages.reduce((sum, entry) => sum + entry.sizeBytes, 0)} bytes).`
-    : '';
+  let liveActivity = restoredMessage ?? '';
   let progressDelivery = Promise.resolve();
   const emitProgress = async (phase: import('@forgemind/core').WindowsAuthoringProgress['phase']) => {
     if (!context.onProgress || !latestCheckpoint) return;
     const processLog = processes.map((process) => `${process.command}\n${process.stdout}\n${process.stderr}`).join('\n');
     const text = truncateUtf8Tail(redactSecrets(`${liveActivity}\n${processLog}`), packet.resourcePolicy.maxLogBytes);
     const progress = { schemaVersion: 1 as const, jobId: packet.jobId, leaseId: packet.leaseId, sessionId: context.sessionId, phase,
-      checkpoint: { resultTreeSha: latestCheckpoint.resultTreeSha, updatedAt: latestCheckpoint.updatedAt, resumedFromCheckpoint: checkout.resumed },
+      checkpoint: { resultTreeSha: latestCheckpoint.resultTreeSha, updatedAt: latestCheckpoint.updatedAt,
+        resumedFromCheckpoint: checkout.resumed || downloadedCheckpoint !== undefined },
       log: { text, sizeBytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') } };
     progressDelivery = progressDelivery.then(() => context.onProgress!(progress)).catch(() => undefined);
     await progressDelivery;
@@ -375,7 +386,7 @@ export async function executeWindowsAuthoring(packet: WindowsAuthoringPacket, co
   return { workspacePath, result };
 }
 
-async function materializePriorPatch(workspacePath: string, patch: string, signal?: AbortSignal): Promise<void> {
+async function materializePriorPatch(workspacePath: string, patch: string | Buffer, signal?: AbortSignal): Promise<void> {
   const ordinary = await spawnWithInput('git.exe', ['apply', '--binary', '--whitespace=nowarn', '-'], workspacePath, patch, signal);
   if (ordinary.exitCode === 0) return;
 
@@ -392,7 +403,7 @@ async function materializePriorPatch(workspacePath: string, patch: string, signa
 
 export async function materializePriorPatchFromIndex(
   workspacePath: string,
-  patch: string,
+  patch: string | Buffer,
   signal?: AbortSignal,
   gitExecutable = 'git.exe'
 ): Promise<void> {
@@ -473,6 +484,7 @@ export function nativeImplementationPrompt(packet: Pick<WindowsAuthoringPacket, 
 export function authoringSemanticHash(packet: WindowsAuthoringPacket): string {
   return createHash('sha256').update(JSON.stringify({ taskId: packet.taskId, baseCommitSha: packet.baseCommitSha,
     prompt: packet.step.prompt, acceptanceCriteria: packet.step.acceptanceCriteria, priorPatch: packet.step.priorPatch,
+    priorPatchRef: packet.step.priorPatchRef,
     previousReviewBlockers: packet.step.previousReviewBlockers, operations: packet.operations,
     requiredCapabilities: packet.requiredCapabilities, executionIntent: packet.executionIntent,
     contentPolicy: packet.contentPolicy, artifactExpectations: packet.artifactExpectations,
@@ -689,7 +701,7 @@ async function prepareCheckout(packet: WindowsAuthoringPacket, root: string, che
       if (status.exitCode !== 0 || status.stdout.trim().length === 0) continue;
       const retainedTree = await gitTree(retainedPath, signal);
       const checkpoint = checkpoints.find((item) => item.resultTreeSha.toLowerCase() === retainedTree.toLowerCase())
-        ?? (packet.step.priorPatch?.trim() ? undefined
+        ?? (priorPatchIdentity(packet.step) ? undefined
           : await captureCheckpoint(packet, retainedPath, 'recovered-physical-workspace', [], selectedUnrealIdentity, signal, outputRoot));
       if (checkpoint && hasRestorableAuthoringCheckpoint(checkpoint)) retained.push({ path: retainedPath, checkpoint });
     } catch { /* inspect the other retained workspaces */ }
@@ -846,10 +858,13 @@ export function checkpointMatchesPacketBaseline(
   checkpoint: Pick<AuthoringDiskCheckpoint, 'inputHash' | 'priorPatchSha256'>,
   packet: Pick<WindowsAuthoringPacket, 'inputHash' | 'step'>
 ): boolean {
-  const priorPatch = packet.step.priorPatch?.trim() ?? '';
-  if (!priorPatch) return true;
-  const expected = createHash('sha256').update(packet.step.priorPatch!, 'utf8').digest('hex');
-  return checkpoint.priorPatchSha256 === expected;
+  const expected = priorPatchIdentity(packet.step);
+  return expected === undefined || checkpoint.priorPatchSha256 === expected;
+}
+
+function priorPatchIdentity(step: WindowsAuthoringPacket['step']): string | undefined {
+  return step.priorPatchRef?.sha256
+    ?? (step.priorPatch?.trim() ? createHash('sha256').update(step.priorPatch, 'utf8').digest('hex') : undefined);
 }
 
 export function hasRestorableAuthoringCheckpoint(
@@ -881,11 +896,10 @@ async function captureCheckpoint(packet: WindowsAuthoringPacket, workspacePath: 
   const patchBytes = Buffer.from(patchResult.stdout, 'utf8'); const lfsObjects = await collectLfsObjects(workspacePath, changedPaths, signal);
   const outputs = outputRoot ? await collectManagedOutputs(outputRoot, packet.resourcePolicy.maxArtifactBytes) : [];
   const tree = await collectIndexedTree(workspacePath, changedPaths, signal);
+  const priorPatchSha256 = priorPatchIdentity(packet.step);
   const checkpoint: AuthoringDiskCheckpoint = { version: 2, status, taskId: packet.taskId, inputHash: packet.inputHash,
     baseCommitSha: packet.baseCommitSha,
-    ...(packet.step.priorPatch?.trim()
-      ? { priorPatchSha256: createHash('sha256').update(packet.step.priorPatch, 'utf8').digest('hex') }
-      : {}),
+    ...(priorPatchSha256 ? { priorPatchSha256 } : {}),
     resultTreeSha, tree, patch: patchResult.stdout,
     resultBundle: { version: 1, format: 'git-binary-patch', sha256: createHash('sha256').update(patchBytes).digest('hex'),
       sizeBytes: patchBytes.length, lfsObjects, outputs }, authoringProvenance: collectCheckpointAuthoringProvenance(processes), unrealProbeIdentity,
@@ -1390,7 +1404,7 @@ async function spawnComplete(executable: string, args: string[], cwd: string, ti
   return await runBoundedProcess(executable, args, { cwd, timeoutMs, signal, maxOutputBytes });
 }
 
-async function spawnWithInput(executable: string, args: string[], cwd: string, input: string, signal?: AbortSignal) {
+async function spawnWithInput(executable: string, args: string[], cwd: string, input: string | Buffer, signal?: AbortSignal) {
   return await runBoundedProcess(executable, args, { cwd, input, timeoutMs: 300_000, signal, maxOutputBytes: 1_000_000 });
 }
 

@@ -149,6 +149,10 @@ describe('native implementation provider lifecycle', () => {
     expect(checkpointMatchesPacketBaseline({ inputHash: 'current-input', priorPatchSha256: expected }, packet)).toBe(true);
     expect(checkpointMatchesPacketBaseline({ inputHash: 'corrected-task-input', priorPatchSha256: expected }, packet)).toBe(true);
     expect(checkpointMatchesPacketBaseline({ inputHash: 'old-input' }, { inputHash: 'new-input', step: {} } as any)).toBe(true);
+    const referencePacket = { inputHash: 'v3-input', step: { ...packet.step, priorPatch: undefined,
+      priorPatchRef: { sha256: expected, sizeBytes: Buffer.byteLength(priorPatch) } } };
+    expect(checkpointMatchesPacketBaseline({ inputHash: 'old-input', priorPatchSha256: expected }, referencePacket)).toBe(true);
+    expect(checkpointMatchesPacketBaseline({ inputHash: 'v3-input' }, referencePacket)).toBe(false);
   });
   it('prefers a materially richer preserved checkpoint over a fresh partial retry', () => {
     const bundle = { version: 1 as const, format: 'git-binary-patch' as const, sha256: 'a', sizeBytes: 1, lfsObjects: [], outputs: [] };

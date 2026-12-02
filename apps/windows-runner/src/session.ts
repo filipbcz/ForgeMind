@@ -8,11 +8,13 @@ export interface SessionOptions {
   controlFailureGraceMs?: number;
   signal?: AbortSignal;
   onClaim: (claim: LeaseClaim, context: { sessionId: string; signal: AbortSignal }) => Promise<void>;
+  onStatus?: (message: string) => void;
 }
 
 /** A renewable foreground session. Nothing is claimed before this method is explicitly called. */
 export async function runManualSession(transport: WindowsRunnerTransport, auth: RunnerCredential, options: SessionOptions): Promise<string> {
   const { sessionId } = await transport.startSession(auth, options.projectIds);
+  options.onStatus?.(`Session ${sessionId} is active; waiting for a compatible job.`);
   const local = new AbortController();
   let explicitlyStopped = options.signal?.aborted === true;
   const stop = () => { explicitlyStopped = true; local.abort(); }; options.signal?.addEventListener('abort', stop, { once: true });
@@ -20,29 +22,48 @@ export async function runManualSession(transport: WindowsRunnerTransport, auth: 
   const controlFailureGraceMs = options.controlFailureGraceMs ?? 45_000;
   let draining = false; let leaseId: string | undefined;
   let idleControlFailureAt: number | undefined; let claimFailureAt: number | undefined;
+  let pendingClaimRequest: string | undefined;
   try {
     while (!local.signal.aborted) {
       try {
         const state = await transport.control(auth, sessionId, leaseId);
-        if (['cancelled', 'expired', 'closed'].includes(state.sessionStatus) || state.leaseStatus === 'cancelled' || state.jobStatus === 'cancelled') break;
+        if (['cancelled', 'expired', 'closed'].includes(state.sessionStatus) || state.leaseStatus === 'cancelled' || state.jobStatus === 'cancelled') {
+          options.onStatus?.(`ForgeMind ended the session or lease (session: ${state.sessionStatus}, lease: ${state.leaseStatus ?? 'none'}).`);
+          break;
+        }
         draining ||= state.sessionStatus === 'draining';
         await transport.heartbeat(auth, sessionId, leaseId);
         idleControlFailureAt = undefined;
-      } catch {
+      } catch (error) {
+        if (idleControlFailureAt === undefined) options.onStatus?.(`Heartbeat or control failed; retrying: ${failureDetail(error)}`);
         idleControlFailureAt ??= Date.now();
-        if (Date.now() - idleControlFailureAt >= controlFailureGraceMs) break;
+        if (Date.now() - idleControlFailureAt >= controlFailureGraceMs) {
+          options.onStatus?.(`Session stopped after repeated heartbeat or control failures: ${failureDetail(error)}`);
+          break;
+        }
         await delay(Math.max(1, interval), local.signal);
         continue;
       }
-      if (draining && !leaseId) break;
+      if (draining && !leaseId) {
+        options.onStatus?.('Session drained.');
+        break;
+      }
       if (!leaseId && !draining) {
         let claim: LeaseClaim;
         try {
-          claim = await transport.claim(auth, sessionId, randomUUID());
+          // A lost response can leave the lease committed on the server.
+          // Retry the same nonce until the claim response is known.
+          pendingClaimRequest ??= randomUUID();
+          claim = await transport.claim(auth, sessionId, pendingClaimRequest);
+          pendingClaimRequest = undefined;
           claimFailureAt = undefined;
-        } catch {
+        } catch (error) {
+          if (claimFailureAt === undefined) options.onStatus?.(`Job claim failed; retrying: ${failureDetail(error)}`);
           claimFailureAt ??= Date.now();
-          if (Date.now() - claimFailureAt >= controlFailureGraceMs) break;
+          if (Date.now() - claimFailureAt >= controlFailureGraceMs) {
+            options.onStatus?.(`Session stopped after repeated job claim failures: ${failureDetail(error)}`);
+            break;
+          }
           await delay(Math.max(1, interval), local.signal);
           continue;
         }
@@ -68,9 +89,11 @@ export async function runManualSession(transport: WindowsRunnerTransport, auth: 
                 }
                 await transport.heartbeat(auth, sessionId, activeLeaseId);
                 controlFailureAt = undefined;
-              } catch {
+              } catch (error) {
+                if (controlFailureAt === undefined) options.onStatus?.(`Active lease heartbeat or control failed; retrying: ${failureDetail(error)}`);
                 controlFailureAt ??= Date.now();
                 if (Date.now() - controlFailureAt >= controlFailureGraceMs) {
+                  options.onStatus?.(`Session stopped after repeated active lease failures: ${failureDetail(error)}`);
                   execution.abort();
                   local.abort();
                   break;
@@ -101,6 +124,10 @@ export async function runManualSession(transport: WindowsRunnerTransport, auth: 
     }
   }
   return sessionId;
+}
+
+function failureDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
